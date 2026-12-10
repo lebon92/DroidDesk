@@ -39,9 +39,22 @@ SDCARD_LOG="/sdcard/Download/droiddesk-setup.log"
 # override with: WALLPAPER_URL="https://..." bash setup.sh)
 WALLPAPER_URL="${WALLPAPER_URL:-}"
 
-# Display defaults (auto-detected via Android getprop; override via XFCE_DPI=<n>)
+# Display & UI scale defaults (auto-detected per device form factor; override via env vars)
+UI_PROFILE=""
+UI_USER_OVERRIDDEN=false
 XFCE_DPI="${XFCE_DPI:-}"
 WALLPAPER_SIZE="1920x1080"
+PANEL1_SIZE="${PANEL1_SIZE:-}"
+PANEL1_ICON_SIZE="${PANEL1_ICON_SIZE:-}"
+PANEL2_SIZE="${PANEL2_SIZE:-}"
+PANEL2_ICON_SIZE="${PANEL2_ICON_SIZE:-}"
+DESKTOP_ICON_SIZE="${DESKTOP_ICON_SIZE:-}"
+PANEL_FONT_PT="${PANEL_FONT_PT:-}"
+PANEL_BTN_PAD="${PANEL_BTN_PAD:-}"
+CURSOR_SIZE="${CURSOR_SIZE:-}"
+if [ -n "${PANEL1_SIZE}${PANEL1_ICON_SIZE}${PANEL2_SIZE}${PANEL2_ICON_SIZE}${DESKTOP_ICON_SIZE}${PANEL_FONT_PT}${PANEL_BTN_PAD}${CURSOR_SIZE}" ]; then
+    UI_USER_OVERRIDDEN=true
+fi
 
 # Runtime process tracking for clean Ctrl+C / SIGTERM cleanup
 ACTIVE_BG_PID=""
@@ -318,20 +331,38 @@ setup_environment() {
     fi
 
     if [ "$is_tablet" = true ]; then
-        if [[ "$DEVICE_MODEL" =~ ^SM-X9 ]] || [[ "$DEVICE_MODEL" =~ Ultra ]]; then
-            WALLPAPER_SIZE="2960x1848"
-        else
-            WALLPAPER_SIZE="2560x1600"
-        fi
-        if [ -z "$XFCE_DPI" ]; then
-            if [ "${lcd_density:-0}" -ge 260 ] 2>/dev/null; then
-                XFCE_DPI="144"
+        if [[ "$DEVICE_MODEL" =~ ^SM-X9 ]] || [[ "$DEVICE_MODEL" =~ Ultra ]] || [ "${lcd_density:-0}" -ge 260 ] 2>/dev/null; then
+            UI_PROFILE="large_tablet"
+            if [[ "$DEVICE_MODEL" =~ ^SM-X9 ]] || [[ "$DEVICE_MODEL" =~ Ultra ]]; then
+                WALLPAPER_SIZE="2960x1848"
             else
-                XFCE_DPI="120"
+                WALLPAPER_SIZE="2560x1600"
             fi
+            XFCE_DPI="${XFCE_DPI:-144}"
+            PANEL1_SIZE="${PANEL1_SIZE:-76}"
+            PANEL1_ICON_SIZE="${PANEL1_ICON_SIZE:-48}"
+            PANEL2_SIZE="${PANEL2_SIZE:-68}"
+            PANEL2_ICON_SIZE="${PANEL2_ICON_SIZE:-48}"
+            DESKTOP_ICON_SIZE="${DESKTOP_ICON_SIZE:-80}"
+            PANEL_FONT_PT="${PANEL_FONT_PT:-13pt}"
+            PANEL_BTN_PAD="${PANEL_BTN_PAD:-6px 12px}"
+            CURSOR_SIZE="${CURSOR_SIZE:-36}"
+        else
+            UI_PROFILE="tablet"
+            WALLPAPER_SIZE="2560x1600"
+            XFCE_DPI="${XFCE_DPI:-120}"
+            PANEL1_SIZE="${PANEL1_SIZE:-58}"
+            PANEL1_ICON_SIZE="${PANEL1_ICON_SIZE:-36}"
+            PANEL2_SIZE="${PANEL2_SIZE:-52}"
+            PANEL2_ICON_SIZE="${PANEL2_ICON_SIZE:-36}"
+            DESKTOP_ICON_SIZE="${DESKTOP_ICON_SIZE:-64}"
+            PANEL_FONT_PT="${PANEL_FONT_PT:-12pt}"
+            PANEL_BTN_PAD="${PANEL_BTN_PAD:-5px 10px}"
+            CURSOR_SIZE="${CURSOR_SIZE:-32}"
         fi
-        echo -e "  [*] Form    : ${WHITE}Tablet${NC} (lcd_density=${lcd_density}) -> XFCE DPI=${XFCE_DPI}, Wallpaper=${WALLPAPER_SIZE}"
+        echo -e "  [*] Form    : ${WHITE}Tablet (${UI_PROFILE})${NC} (lcd_density=${lcd_density}) -> DPI=${XFCE_DPI}, Panel=${PANEL1_SIZE}px, Icons=${DESKTOP_ICON_SIZE}px"
     else
+        UI_PROFILE="phone"
         WALLPAPER_SIZE="1920x1080"
         if [ -z "$XFCE_DPI" ]; then
             if [ "${lcd_density:-0}" -ge 400 ] 2>/dev/null; then
@@ -340,7 +371,15 @@ setup_environment() {
                 XFCE_DPI="120"
             fi
         fi
-        echo -e "  [*] Form    : ${WHITE}Phone/Other${NC} (lcd_density=${lcd_density}) -> XFCE DPI=${XFCE_DPI}"
+        PANEL1_SIZE="${PANEL1_SIZE:-44}"
+        PANEL1_ICON_SIZE="${PANEL1_ICON_SIZE:-28}"
+        PANEL2_SIZE="${PANEL2_SIZE:-40}"
+        PANEL2_ICON_SIZE="${PANEL2_ICON_SIZE:-28}"
+        DESKTOP_ICON_SIZE="${DESKTOP_ICON_SIZE:-48}"
+        PANEL_FONT_PT="${PANEL_FONT_PT:-11pt}"
+        PANEL_BTN_PAD="${PANEL_BTN_PAD:-4px 8px}"
+        CURSOR_SIZE="${CURSOR_SIZE:-24}"
+        echo -e "  [*] Form    : ${WHITE}Phone/Compact (${UI_PROFILE})${NC} (lcd_density=${lcd_density}) -> DPI=${XFCE_DPI}, Panel=${PANEL1_SIZE}px, Icons=${DESKTOP_ICON_SIZE}px"
     fi
 
     if [ "${ANDROID_SDK:-0}" -ge 31 ] 2>/dev/null; then
@@ -1172,18 +1211,33 @@ step_theme_xfce() {
              ~/.config/gtk-3.0 \
              ~/.local/share/themes
 
-    # High-contrast, touch-friendly tablet panel styling
-    cat > ~/.config/gtk-3.0/gtk.css << 'CSSEOF'
-/* DroidDesk tablet panel styling */
+    # Persist detected UI sizing profile so xfce-first-run.sh scales accurately per device
+    cat > ~/.config/xfce-ui-profile.sh << UIEOF
+UI_PROFILE="${UI_PROFILE:-phone}"
+UI_USER_OVERRIDDEN="${UI_USER_OVERRIDDEN:-false}"
+XFCE_DPI="${XFCE_DPI:-120}"
+PANEL1_SIZE="${PANEL1_SIZE:-44}"
+PANEL1_ICON_SIZE="${PANEL1_ICON_SIZE:-28}"
+PANEL2_SIZE="${PANEL2_SIZE:-40}"
+PANEL2_ICON_SIZE="${PANEL2_ICON_SIZE:-28}"
+DESKTOP_ICON_SIZE="${DESKTOP_ICON_SIZE:-48}"
+PANEL_FONT_PT="${PANEL_FONT_PT:-11pt}"
+PANEL_BTN_PAD="${PANEL_BTN_PAD:-4px 8px}"
+CURSOR_SIZE="${CURSOR_SIZE:-24}"
+UIEOF
+
+    # High-contrast, responsive panel styling (scaled to detected form factor)
+    cat > ~/.config/gtk-3.0/gtk.css << CSSEOF
+/* DroidDesk responsive panel styling (profile: ${UI_PROFILE:-phone}) */
 .xfce4-panel {
     background-color: rgba(24, 26, 38, 0.96);
     color: #f8f8f2;
-    font-size: 13pt;
+    font-size: ${PANEL_FONT_PT:-11pt};
     font-weight: 500;
 }
 .xfce4-panel button {
     color: #f8f8f2;
-    padding: 6px 12px;
+    padding: ${PANEL_BTN_PAD:-4px 8px};
     border-radius: 8px;
 }
 .xfce4-panel button:hover {
@@ -1218,10 +1272,10 @@ FCEOF
   <property name="Net" type="empty">
     <property name="ThemeName" type="string" value="Adwaita-dark"/>
     <property name="IconThemeName" type="string" value="Adwaita"/>
-    <property name="CursorSize" type="int" value="32"/>
+    <property name="CursorSize" type="int" value="${CURSOR_SIZE:-24}"/>
   </property>
   <property name="Xft" type="empty">
-    <property name="DPI" type="int" value="${XFCE_DPI}"/>
+    <property name="DPI" type="int" value="${XFCE_DPI:-120}"/>
     <property name="Antialias" type="int" value="1"/>
     <property name="Hinting" type="int" value="1"/>
     <property name="HintStyle" type="string" value="hintslight"/>
@@ -1230,7 +1284,7 @@ FCEOF
   <property name="Gtk" type="empty">
     <property name="FontName" type="string" value="Sans 11"/>
     <property name="MonospaceFontName" type="string" value="DejaVu Sans Mono 11"/>
-    <property name="CursorThemeSize" type="int" value="32"/>
+    <property name="CursorThemeSize" type="int" value="${CURSOR_SIZE:-24}"/>
     <property name="DecorationLayout" type="string" value="menu:minimize,maximize,close"/>
     <property name="MenuImages" type="bool" value="true"/>
     <property name="ButtonImages" type="bool" value="true"/>
@@ -1309,8 +1363,8 @@ TERMEOF
 </channel>
 KBEOF
 
-    # ---- Desktop settings ----
-    cat > ~/.config/xfce4/xfconf/xfce-perchannel-xml/xfce4-desktop.xml << 'DESKEOF'
+    # ---- Desktop settings (scaled to detected form factor) ----
+    cat > ~/.config/xfce4/xfconf/xfce-perchannel-xml/xfce4-desktop.xml << DESKEOF
 <?xml version="1.0" encoding="UTF-8"?>
 <channel name="xfce4-desktop" version="1.0">
   <property name="desktop-icons" type="empty">
@@ -1320,42 +1374,136 @@ KBEOF
       <property name="show-trash" type="bool" value="true"/>
       <property name="show-removable" type="bool" value="true"/>
     </property>
-    <property name="icon-size" type="uint" value="80"/>
-    <property name="tooltip-size" type="double" value="80"/>
+    <property name="icon-size" type="uint" value="${DESKTOP_ICON_SIZE:-48}"/>
+    <property name="tooltip-size" type="double" value="${DESKTOP_ICON_SIZE:-48}"/>
   </property>
 </channel>
 DESKEOF
 
-    # ---- First-run script (panel + wallpaper via xfconf-query) ----
+    # ---- First-run script (panel + wallpaper scaled to device & live XRandR resolution) ----
     cat > ~/.config/xfce-first-run.sh << 'FREOF'
 #!/data/data/com.termux/files/usr/bin/bash
 WALLPAPER="$HOME/.config/linux-wallpaper.jpg"
+[ -f "$HOME/.config/xfce-ui-profile.sh" ] && source "$HOME/.config/xfce-ui-profile.sh"
+
+# Safe fallbacks if profile file is absent
+UI_PROFILE="${UI_PROFILE:-phone}"
+UI_USER_OVERRIDDEN="${UI_USER_OVERRIDDEN:-false}"
+PANEL1_SIZE="${PANEL1_SIZE:-44}"
+PANEL1_ICON_SIZE="${PANEL1_ICON_SIZE:-28}"
+PANEL2_SIZE="${PANEL2_SIZE:-40}"
+PANEL2_ICON_SIZE="${PANEL2_ICON_SIZE:-28}"
+DESKTOP_ICON_SIZE="${DESKTOP_ICON_SIZE:-48}"
+PANEL_FONT_PT="${PANEL_FONT_PT:-11pt}"
+PANEL_BTN_PAD="${PANEL_BTN_PAD:-4px 8px}"
+CURSOR_SIZE="${CURSOR_SIZE:-24}"
 
 sleep 4
+
+# Cross-check live XRandR display dimensions (handles both landscape and portrait boots)
+# Ensures large tablet sizing (76px bar / 80px icons) is ONLY applied on >=2500px tablets.
+SCREEN_RES=$(xrandr 2>/dev/null | awk '/ connected/{match($0, /[0-9]+x[0-9]+/); if (RSTART) { print substr($0, RSTART, RLENGTH); exit }}')
+SCREEN_W="${SCREEN_RES%x*}"
+SCREEN_H="${SCREEN_RES#*x}"
+MAX_DIM=""
+if [[ "$SCREEN_W" =~ ^[0-9]+$ ]] && [[ "$SCREEN_H" =~ ^[0-9]+$ ]]; then
+    if [ "$SCREEN_W" -ge "$SCREEN_H" ]; then
+        MAX_DIM="$SCREEN_W"
+    else
+        MAX_DIM="$SCREEN_H"
+    fi
+fi
+
+RUNTIME_PROFILE="$UI_PROFILE"
+if [ "$UI_USER_OVERRIDDEN" != "true" ] && [ -n "$MAX_DIM" ]; then
+    if [ "$MAX_DIM" -le 1400 ] || [ "$UI_PROFILE" = "phone" ]; then
+        RUNTIME_PROFILE="phone"
+        PANEL1_SIZE=44
+        PANEL1_ICON_SIZE=28
+        PANEL2_SIZE=40
+        PANEL2_ICON_SIZE=28
+        DESKTOP_ICON_SIZE=48
+        PANEL_FONT_PT="11pt"
+        PANEL_BTN_PAD="4px 8px"
+        CURSOR_SIZE=24
+    elif [ "$MAX_DIM" -lt 2500 ]; then
+        RUNTIME_PROFILE="tablet"
+        PANEL1_SIZE=58
+        PANEL1_ICON_SIZE=36
+        PANEL2_SIZE=52
+        PANEL2_ICON_SIZE=36
+        DESKTOP_ICON_SIZE=64
+        PANEL_FONT_PT="12pt"
+        PANEL_BTN_PAD="5px 10px"
+        CURSOR_SIZE=32
+    else
+        RUNTIME_PROFILE="large_tablet"
+        PANEL1_SIZE=76
+        PANEL1_ICON_SIZE=48
+        PANEL2_SIZE=68
+        PANEL2_ICON_SIZE=48
+        DESKTOP_ICON_SIZE=80
+        PANEL_FONT_PT="13pt"
+        PANEL_BTN_PAD="6px 12px"
+        CURSOR_SIZE=36
+    fi
+
+    # Sync GTK panel CSS and cursor size if live XRandR refined the install-time tier
+    if [ "$RUNTIME_PROFILE" != "$UI_PROFILE" ]; then
+        mkdir -p "$HOME/.config/gtk-3.0"
+        cat > "$HOME/.config/gtk-3.0/gtk.css" << CSSEOF
+/* DroidDesk responsive panel styling (profile: ${RUNTIME_PROFILE}, live: ${SCREEN_RES}) */
+.xfce4-panel {
+    background-color: rgba(24, 26, 38, 0.96);
+    color: #f8f8f2;
+    font-size: ${PANEL_FONT_PT};
+    font-weight: 500;
+}
+.xfce4-panel button {
+    color: #f8f8f2;
+    padding: ${PANEL_BTN_PAD};
+    border-radius: 8px;
+}
+.xfce4-panel button:hover {
+    background-color: rgba(255, 255, 255, 0.14);
+}
+.xfce4-panel button:checked,
+.xfce4-panel button:active {
+    background-color: rgba(233, 84, 32, 0.45);
+    color: #ffffff;
+}
+.xfce4-panel label {
+    color: #f8f8f2;
+}
+CSSEOF
+        xfconf-query -c xsettings -p /Net/CursorSize -n -t int -s "$CURSOR_SIZE" 2>/dev/null || true
+        xfconf-query -c xsettings -p /Gtk/CursorThemeSize -n -t int -s "$CURSOR_SIZE" 2>/dev/null || true
+    fi
+fi
 
 xfconf-query -c xsettings -p /Net/ThemeName -n -t string -s "Adwaita-dark" 2>/dev/null || true
 xfconf-query -c xfwm4 -p /general/theme -n -t string -s "Default-xhdpi" 2>/dev/null || true
 
 xfconf-query -c xfce4-panel -p /panels/dark-mode -n -t bool -s true 2>/dev/null || true
 xfconf-query -c xfce4-panel -p /panels/panel-1/position -n -t string -s "p=8;x=0;y=0" 2>/dev/null || true
-xfconf-query -c xfce4-panel -p /panels/panel-1/size -n -t uint -s 76 2>/dev/null || true
-xfconf-query -c xfce4-panel -p /panels/panel-1/icon-size -n -t uint -s 48 2>/dev/null || true
+xfconf-query -c xfce4-panel -p /panels/panel-1/size -n -t uint -s "$PANEL1_SIZE" 2>/dev/null || true
+xfconf-query -c xfce4-panel -p /panels/panel-1/icon-size -n -t uint -s "$PANEL1_ICON_SIZE" 2>/dev/null || true
 xfconf-query -c xfce4-panel -p /panels/panel-1/length -n -t double -s 100.0 2>/dev/null || true
 xfconf-query -c xfce4-panel -p /panels/panel-1/position-locked -n -t bool -s true 2>/dev/null || true
 xfconf-query -c xfce4-panel -p /panels/panel-1/background-style -n -t uint -s 0 2>/dev/null || true
 
 if xfconf-query -c xfce4-panel -p /panels/panel-2/plugin-ids >/dev/null 2>&1; then
-    SCREEN_W=$(xrandr 2>/dev/null | awk '/ connected/{match($0, /[0-9]+x[0-9]+/); if (RSTART) { split(substr($0, RSTART, RLENGTH), a, "x"); print a[1]; exit }}')
-    xfconf-query -c xfce4-panel -p /panels/panel-2/position -n -t string -s "p=2;x=${SCREEN_W:-2960};y=0" 2>/dev/null || true
-    xfconf-query -c xfce4-panel -p /panels/panel-2/size -n -t uint -s 68 2>/dev/null || true
-    xfconf-query -c xfce4-panel -p /panels/panel-2/icon-size -n -t uint -s 48 2>/dev/null || true
+    xfconf-query -c xfce4-panel -p /panels/panel-2/position -n -t string -s "p=2;x=${SCREEN_W:-1920};y=0" 2>/dev/null || true
+    xfconf-query -c xfce4-panel -p /panels/panel-2/size -n -t uint -s "$PANEL2_SIZE" 2>/dev/null || true
+    xfconf-query -c xfce4-panel -p /panels/panel-2/icon-size -n -t uint -s "$PANEL2_ICON_SIZE" 2>/dev/null || true
     xfconf-query -c xfce4-panel -p /panels/panel-2/position-locked -n -t bool -s true 2>/dev/null || true
     xfconf-query -c xfce4-panel -p /panels/panel-2/background-style -n -t uint -s 0 2>/dev/null || true
     xfconf-query -c xfce4-panel -p /panels/panel-2/autohide-behavior -n -t uint -s 1 2>/dev/null || true
 fi
 xfce4-panel -r >/dev/null 2>&1 &
 
-xfconf-query -c xfce4-desktop -p /desktop-icons/icon-size -n -t uint -s 80 2>/dev/null || true
+xfconf-query -c xfce4-desktop -p /desktop-icons/icon-size -n -t uint -s "$DESKTOP_ICON_SIZE" 2>/dev/null || true
+xfconf-query -c xfce4-desktop -p /desktop-icons/tooltip-size -n -t double -s "$DESKTOP_ICON_SIZE" 2>/dev/null || true
 if [ -f "$WALLPAPER" ]; then
     # Detect connected XRandR monitor name (e.g. 'builtin' on Termux:X11) and create properties
     MONITORS=$(xrandr 2>/dev/null | awk '/ connected/{print $1}')
