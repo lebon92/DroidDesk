@@ -89,7 +89,7 @@ Install it on your phone. This is the display server that renders the desktop.
 Open Termux and run:
 
 ```bash
-curl -sL https://raw.githubusercontent.com/orailnoor/DroidDesk/main/termux-linux-setup.sh -o setup.sh
+curl -sL https://raw.githubusercontent.com/lebon92/DroidDesk/main/termux-linux-setup.sh -o setup.sh
 bash setup.sh
 ```
 
@@ -182,11 +182,12 @@ Add this line:
 
 | Command | What It Does |
 |---|---|
-| `bash ~/start-x11.sh` | Start desktop via Termux-X11 |
+| `bash ~/start-x11.sh` | Start desktop via Termux-X11 (auto-starts Mali VirGL/ANGLE server when present) |
+| `gpu-run <app>` | Launch a native Termux or Ubuntu PRoot 3D/OpenGL app with Mali VirGL/ANGLE acceleration |
 | `bash ~/start-vnc.sh` | Start desktop via VNC (if installed) |
-| `bash ~/start-proot.sh` | Open Proot Linux shell |
-| `bash ~/proot-menu-sync.sh` | Sync Proot apps to desktop menu |
-| `bash ~/stop-linux.sh` | Stop all sessions |
+| `bash ~/start-proot.sh` | Open Ubuntu PRoot Linux shell (`--shared-tmp`, audio & `gpu-run` ready) |
+| `bash ~/proot-menu-sync.sh` | Sync PRoot apps to desktop menu (`proot-distro 5.4+` & legacy compatible) |
+| `bash ~/stop-linux.sh` | Stop all sessions (X11, VirGL, PulseAudio, D-Bus, XFCE) |
 
 ## Notes
 
@@ -199,10 +200,19 @@ Add this line:
 >
 > Without this, long-running sessions (VNC, Termux-X11) may be killed by the OS without warning.
 
-- Termux-X11 directly on the phone is faster than VNC. Use VNC only when you need monitor output through the Pi bridge or remote access from another device.
-- For standalone phone use without a monitor, Termux-X11 is the recommended option.
-- The Proot container shares the display with the native Termux desktop. Apps installed in Proot render on the same screen.
-- GPU acceleration works best on Adreno GPUs (Qualcomm Snapdragon phones). Other GPUs fall back to software rendering.
+- Termux-X11 directly on the device is faster than VNC. Use VNC only when you need monitor output through the Pi bridge or remote access from another device.
+- **ARM Mali (MediaTek Dimensity / Exynos, e.g. Samsung Galaxy Tab S11 Ultra / S10 Ultra):** `termux-linux-setup.sh` detects Mali accurately (never misclassifying Samsung MediaTek/Exynos devices as Adreno), uses official Termux `mesa` (`llvmpipe`/`swrast`) for a crash-free XFCE4 shell, and installs `virglrenderer-android` + `angle-android` so 3D apps can opt into Mali hardware acceleration via `gpu-run <app>` (both in native Termux and inside Ubuntu PRoot). You can override the ANGLE backend with `VIRGL_BACKEND=angle-vulkan|angle-gl|native|off bash ~/start-x11.sh`.
+- **Qualcomm Adreno (Snapdragon):** Uses official Termux `mesa` + `mesa-vulkan-icd-freedreno` (Turnip + Zink) hardware acceleration.
+- **Fast mirrors & IPv4 reliability:** The setup script pins Termux's Cloudflare CDN mirrors (`packages-cf.termux.dev`) with IPv4 and 25s timeouts to avoid stalled community IPv6 mirrors, logs full output to `~/droiddesk-setup.log`, and cleans up cleanly on `Ctrl+C`.
+- **ADB shortcut to disable Android 12–17 child process restrictions & Doze throttling:**
+  ```bash
+  adb shell device_config set_sync_disabled_for_tests persistent
+  adb shell device_config put activity_manager max_phantom_processes 2147483647
+  adb shell settings put global settings_enable_monitor_phantom_procs false
+  adb shell dumpsys deviceidle whitelist +com.termux
+  adb shell dumpsys deviceidle whitelist +com.termux.x11
+  ```
+- The Proot container shares `/tmp` (`--shared-tmp`), X11, VirGL, and PulseAudio (`127.0.0.1`) with the native Termux desktop. Apps installed in Proot render on the same screen.
 
 ## Credits
 

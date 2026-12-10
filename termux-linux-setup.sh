@@ -1,16 +1,24 @@
 #!/data/data/com.termux/files/usr/bin/bash
 #######################################################
-#  Termux Linux Setup Script
+#  DroidDesk — Termux Linux Setup Script
 #
 #  Features:
-#  - XFCE4 / LXQt / MATE / KDE Desktop
-#  - Smart GPU acceleration (Turnip/Zink)
-#  - Termux-X11 display + optional VNC
-#  - Modern dark XFCE theme + auto wallpaper
-#  - Proot Linux container (Ubuntu/Debian/Kali)
-#  - Proot App Bridge (apt installs appear in XFCE menu)
-#  - Python & Web Dev environment
+#  - Accurate GPU detection (ARM Mali / MediaTek / Exynos,
+#    Qualcomm Adreno, and generic GPUs)
+#  - ARM Mali: Official Mesa (llvmpipe for stable XFCE4) +
+#    VirGL/ANGLE (`virgl_test_server_android`) + `gpu-run`
+#    for on-demand Mali 3D hardware acceleration
+#  - Qualcomm Adreno: Official Mesa Zink + Turnip (Freedreno)
+#  - Fast Cloudflare CDN Termux mirrors + IPv4/timeout guards
+#  - Self-healing dpkg/apt recovery & clean Ctrl+C handling
+#  - Full installation logging (~/droiddesk-setup.log)
+#  - Termux-X11 display + optional VNC + AAudio PulseAudio
+#  - HiDPI-aware dark XFCE4 theme + DejaVu Sans Mono fix
+#  - Ubuntu PRoot container (proot-distro 5.4+ compatible) +
+#    shared /tmp + Proot App Menu Bridge v4
 #######################################################
+
+set -o pipefail
 
 # ============== CONFIGURATION ==============
 TOTAL_STEPS=12
@@ -18,10 +26,26 @@ CURRENT_STEP=0
 DE_CHOICE="1"
 DE_NAME="XFCE4"
 VNC_ENABLED=false
-SETUP_USERNAME="user"
+SETUP_USERNAME="root"
+PROOT_DISTRO="ubuntu"
+PROOT_LABEL="Ubuntu"
 
-# Wallpaper URL — Ubuntu 4K wallpaper (set by user)
+TERMUX_PREFIX="${PREFIX:-/data/data/com.termux/files/usr}"
+TERMUX_TMP="${TMPDIR:-${TERMUX_PREFIX}/tmp}"
+LOG_FILE="$HOME/droiddesk-setup.log"
+SDCARD_LOG="/sdcard/Download/droiddesk-setup.log"
+
+# Optional wallpaper URL (falls back cleanly to generated dark gradient)
 WALLPAPER_URL="https://wallpapercave.com/download/ubuntu-4k-wallpapers-wp8303186"
+
+# Display defaults (auto-adjusted from `wm size` during hardware detection)
+XFCE_DPI="120"
+WALLPAPER_SIZE="1920x1080"
+
+# Runtime process tracking for clean Ctrl+C / SIGTERM cleanup
+ACTIVE_BG_PID=""
+ACTIVE_STEP_LOG=""
+WAKELOCK_ACQUIRED=false
 
 # ============== COLORS ==============
 RED='\033[0;31m'
@@ -35,7 +59,56 @@ GRAY='\033[0;90m'
 NC='\033[0m'
 BOLD='\033[1m'
 
-# ============== PROGRESS FUNCTIONS ==============
+# ============== SIGNAL & CLEANUP TRAPS ==============
+sync_log() {
+    [ -d "/sdcard/Download" ] && cp "$LOG_FILE" "$SDCARD_LOG" 2>/dev/null || true
+}
+
+kill_tree() {
+    local pid="$1"
+    [ -n "$pid" ] || return 0
+    local child
+    for child in $(pgrep -P "$pid" 2>/dev/null || true); do
+        kill_tree "$child"
+    done
+    kill -9 "$pid" 2>/dev/null || true
+}
+
+cleanup_on_exit() {
+    if [ "$WAKELOCK_ACQUIRED" = true ] && command -v termux-wake-unlock >/dev/null 2>&1; then
+        termux-wake-unlock >/dev/null 2>&1 || true
+        WAKELOCK_ACQUIRED=false
+    fi
+    [ -n "$ACTIVE_STEP_LOG" ] && rm -f "$ACTIVE_STEP_LOG" 2>/dev/null || true
+    sync_log
+}
+
+cleanup_on_interrupt() {
+    echo ""
+    echo -e "${YELLOW}[!] Setup interrupted — stopping active background tasks...${NC}"
+    if [ -n "$ACTIVE_BG_PID" ]; then
+        kill_tree "$ACTIVE_BG_PID"
+        wait "$ACTIVE_BG_PID" 2>/dev/null || true
+        ACTIVE_BG_PID=""
+    fi
+    cleanup_on_exit
+    echo -e "${YELLOW}[!] Stopped cleanly. Full log saved at: ${LOG_FILE}${NC}"
+    exit 130
+}
+
+trap cleanup_on_interrupt INT TERM
+trap cleanup_on_exit EXIT
+
+# Initialize log file
+mkdir -p "$TERMUX_TMP"
+{
+    echo "============================================================"
+    echo "DroidDesk Setup Log - $(date)"
+    echo "PREFIX=$TERMUX_PREFIX HOME=$HOME TMPDIR=$TERMUX_TMP"
+    echo "============================================================"
+} > "$LOG_FILE"
+
+# ============== PROGRESS & LOGGING FUNCTIONS ==============
 update_progress() {
     CURRENT_STEP=$((CURRENT_STEP + 1))
     PERCENT=$((CURRENT_STEP * 100 / TOTAL_STEPS))
@@ -56,29 +129,113 @@ update_progress() {
 spinner() {
     local pid=$1
     local message=$2
+    local step_log=$3
     local spin='-\|/'
     local i=0
-    while kill -0 $pid 2>/dev/null; do
+    ACTIVE_BG_PID="$pid"
+    ACTIVE_STEP_LOG="$step_log"
+    while kill -0 "$pid" 2>/dev/null; do
         i=$(( (i+1) % 4 ))
-        printf "\r  [*] ${message} ${CYAN}${spin:$i:1}${NC}  "
+        printf "\r  [*] %s ${CYAN}%s${NC}  " "$message" "${spin:$i:1}"
         sleep 0.1
     done
-    wait $pid
+    wait "$pid"
     local exit_code=$?
-    if [ $exit_code -eq 0 ]; then
-        printf "\r  [+] ${message}                    \n"
+    ACTIVE_BG_PID=""
+    if [ "$exit_code" -eq 0 ]; then
+        printf "\r  ${GREEN}[+]${NC} %s                    \n" "$message"
     else
-        printf "\r  [-] ${message} ${RED}(failed)${NC}     \n"
+        printf "\r  ${RED}[-]${NC} %s ${RED}(failed - code %d)${NC}     \n" "$message" "$exit_code"
+        if [ -n "$step_log" ] && [ -s "$step_log" ]; then
+            echo -e "${YELLOW}      --- Last error lines (full log: $LOG_FILE) ---${NC}"
+            tail -n 6 "$step_log" | sed 's/^/      | /'
+        fi
     fi
-    return $exit_code
+    return "$exit_code"
+}
+
+run_logged() {
+    local message=$1
+    shift
+    local step_log
+    step_log=$(mktemp "${TERMUX_TMP}/dd_step.XXXXXX")
+    {
+        echo ""
+        echo ">>> [$message] $*"
+    } >> "$LOG_FILE"
+    ( "$@" > "$step_log" 2>&1 ) &
+    spinner $! "$message" "$step_log"
+    local rc=$?
+    cat "$step_log" >> "$LOG_FILE" 2>/dev/null || true
+    rm -f "$step_log"
+    ACTIVE_STEP_LOG=""
+    sync_log
+    return "$rc"
+}
+
+apt_noninteractive() {
+    DEBIAN_FRONTEND=noninteractive apt-get \
+        -o Dpkg::Options::="--force-confdef" \
+        -o Dpkg::Options::="--force-confold" \
+        -o Acquire::ForceIPv4=true \
+        -o Acquire::http::Timeout=25 \
+        -o Acquire::https::Timeout=25 \
+        -o Acquire::Retries=3 \
+        "$@"
+}
+
+configure_fast_mirrors() {
+    local apt_dir="${TERMUX_PREFIX}/etc/apt"
+    mkdir -p "${apt_dir}/sources.list.d"
+    echo "deb https://packages-cf.termux.dev/apt/termux-main stable main" > "${apt_dir}/sources.list"
+    if [ -f "${apt_dir}/sources.list.d/x11.list" ]; then
+        echo "deb https://packages-cf.termux.dev/apt/termux-x11 x11 main" > "${apt_dir}/sources.list.d/x11.list"
+    fi
+    if [ -f "${apt_dir}/sources.list.d/tur.list" ]; then
+        echo "deb https://tur.kcubeterm.com tur-packages tur" > "${apt_dir}/sources.list.d/tur.list"
+    fi
+    # Point Termux `pkg` to Cloudflare mirror too when available
+    if [ -f "${TERMUX_PREFIX}/etc/termux/mirrors/all/packages-cf.termux.dev" ]; then
+        ln -sf "${TERMUX_PREFIX}/etc/termux/mirrors/all/packages-cf.termux.dev" \
+            "${TERMUX_PREFIX}/etc/termux/chosen_mirrors" 2>/dev/null || true
+    fi
+}
+
+repair_dpkg_state() {
+    DEBIAN_FRONTEND=noninteractive dpkg --configure -a >> "$LOG_FILE" 2>&1 || true
+    apt_noninteractive -f install -y >> "$LOG_FILE" 2>&1 || true
 }
 
 install_pkg() {
     local pkg=$1
     local name=${2:-$pkg}
-    (DEBIAN_FRONTEND=noninteractive apt-get install -y \
-        -o Dpkg::Options::="--force-confold" $pkg > /dev/null 2>&1) &
-    spinner $! "Installing ${name}..."
+    local step_log
+    step_log=$(mktemp "${TERMUX_TMP}/dd_pkg.XXXXXX")
+    {
+        echo ""
+        echo ">>> [install_pkg] $pkg ($name)"
+    } >> "$LOG_FILE"
+
+    (
+        apt_noninteractive install -y $pkg > "$step_log" 2>&1
+        rc=$?
+        if [ "$rc" -ne 0 ]; then
+            echo "--- First attempt failed (rc=$rc); repairing dpkg and refreshing apt ---" >> "$step_log"
+            DEBIAN_FRONTEND=noninteractive dpkg --configure -a >> "$step_log" 2>&1 || true
+            apt_noninteractive -f install -y >> "$step_log" 2>&1 || true
+            apt_noninteractive update -y >> "$step_log" 2>&1 || true
+            apt_noninteractive install -y $pkg >> "$step_log" 2>&1
+            rc=$?
+        fi
+        exit "$rc"
+    ) &
+    spinner $! "Installing ${name}..." "$step_log"
+    local rc=$?
+    cat "$step_log" >> "$LOG_FILE" 2>/dev/null || true
+    rm -f "$step_log"
+    ACTIVE_STEP_LOG=""
+    sync_log
+    return "$rc"
 }
 
 # ============== BANNER ==============
@@ -86,105 +243,137 @@ show_banner() {
     clear
     echo -e "${CYAN}"
     cat << 'BANNER'
-    ╔══════════════════════════════════════════╗
-    ║                                          ║
-    ║       Termux Linux Setup Script          ║
-    ║       X11 + Proot + Modern XFCE          ║
-    ║                                          ║
-    ╚══════════════════════════════════════════╝
+    ╔══════════════════════════════════════════════╗
+    ║                                              ║
+    ║       DroidDesk Termux Linux Setup           ║
+    ║   X11 + Proot + XFCE4 + Mali/Adreno Support  ║
+    ║                                              ║
+    ╚══════════════════════════════════════════════╝
 BANNER
     echo -e "${NC}"
+    echo -e "  ${GRAY}Full installation log: ${LOG_FILE}${NC}"
     echo ""
 }
 
-# ============== DEVICE & DE SELECTION ==============
+# ============== DEVICE & GPU DETECTION ==============
 setup_environment() {
-    echo -e "${PURPLE}[*] Detecting your device...${NC}"
+    echo -e "${PURPLE}[*] Detecting your device & GPU hardware...${NC}"
     echo ""
+
+    if command -v termux-wake-lock >/dev/null 2>&1; then
+        termux-wake-lock >/dev/null 2>&1 && WAKELOCK_ACQUIRED=true || true
+    fi
 
     DEVICE_MODEL=$(getprop ro.product.model 2>/dev/null || echo "Unknown")
     DEVICE_BRAND=$(getprop ro.product.brand 2>/dev/null || echo "Unknown")
     ANDROID_VERSION=$(getprop ro.build.version.release 2>/dev/null || echo "Unknown")
+    ANDROID_SDK=$(getprop ro.build.version.sdk 2>/dev/null || echo "0")
     CPU_ABI=$(getprop ro.product.cpu.abi 2>/dev/null || echo "arm64-v8a")
-    GPU_VENDOR=$(getprop ro.hardware.egl 2>/dev/null || echo "")
+    SOC_VENDOR=$(getprop ro.soc.manufacturer 2>/dev/null || echo "")
+    SOC_MODEL=$(getprop ro.soc.model 2>/dev/null || getprop ro.board.platform 2>/dev/null || echo "Unknown")
+    GPU_EGL=$(getprop ro.hardware.egl 2>/dev/null || echo "")
+    GPU_VULKAN=$(getprop ro.hardware.vulkan 2>/dev/null || echo "")
 
-    echo -e "  [*] Device : ${WHITE}${DEVICE_BRAND} ${DEVICE_MODEL}${NC}"
-    echo -e "  [*] Android: ${WHITE}${ANDROID_VERSION}${NC}"
+    local egl_lc="${GPU_EGL,,}"
+    local vk_lc="${GPU_VULKAN,,}"
+    local soc_lc="${SOC_VENDOR,,} ${SOC_MODEL,,}"
 
-    if [[ "$GPU_VENDOR" == *"adreno"* ]] || \
-       [[ "$DEVICE_BRAND" =~ [Ss]amsung|[Oo]ne[Pp]lus|[Xx]iaomi|[Rr]edmi|[Pp]oco|[Mm]oto|motorola ]]; then
+    echo -e "  [*] Device  : ${WHITE}${DEVICE_BRAND} ${DEVICE_MODEL}${NC}"
+    echo -e "  [*] SoC     : ${WHITE}${SOC_VENDOR:-Unknown} ${SOC_MODEL}${NC} (${CPU_ABI})"
+    echo -e "  [*] Android : ${WHITE}${ANDROID_VERSION}${NC} (SDK ${ANDROID_SDK})"
+    echo -e "  [*] EGL/VK  : ${WHITE}${GPU_EGL:-unknown} / ${GPU_VULKAN:-unknown}${NC}"
+
+    # Accurate GPU detection: inspect actual EGL/Vulkan props & kernel device nodes.
+    # Never infer Adreno from device brand (Samsung, Xiaomi, etc. also ship MediaTek/Exynos Mali!).
+    if [[ "$egl_lc" == *"mali"* ]] || [[ "$vk_lc" == *"mali"* ]] || \
+       [[ -e "/dev/mali0" ]] || [[ "$soc_lc" == *"mediatek"* ]] || [[ "$soc_lc" == *"mt6"* ]]; then
+        GPU_DRIVER="mali_virgl"
+        echo -e "  [*] GPU     : ${GREEN}ARM Mali (MediaTek/Exynos)${NC}"
+        echo -e "      ${CYAN}Mode: Official Mesa (llvmpipe for stable XFCE4) + VirGL/ANGLE (gpu-run for 3D)${NC}"
+    elif [[ -e "/dev/kgsl-3d0" ]] || [[ "$egl_lc" == *"adreno"* ]] || [[ "$vk_lc" == *"adreno"* ]]; then
         GPU_DRIVER="freedreno"
-        echo -e "  [*] GPU    : ${WHITE}Adreno — Hardware Acceleration Enabled${NC}"
+        echo -e "  [*] GPU     : ${GREEN}Qualcomm Adreno — Turnip + Zink Enabled${NC}"
     else
-        GPU_DRIVER="zink_native"
-        echo -e "  [*] GPU    : ${WHITE}Non-Adreno — Zink/LLVMpipe fallback${NC}"
-        echo -e "${YELLOW}      [!] Recommend XFCE or LXQt for best performance.${NC}"
+        GPU_DRIVER="software"
+        echo -e "  [*] GPU     : ${YELLOW}Generic/Other (${GPU_EGL:-unknown}) — Official Mesa llvmpipe${NC}"
     fi
     echo ""
 
-    # ── Hardcoded to XFCE4 (DroidDesk default) ──
-    DE_CHOICE="1"
-    DE_NAME="XFCE4"
-    echo -e "${GREEN}[+] Desktop: ${DE_NAME} (default)${NC}"
+    # Detect screen dimensions for tablet vs phone HiDPI defaults
+    local wm_size
+    wm_size=$(wm size 2>/dev/null | grep -oE '[0-9]+x[0-9]+' | tail -n 1 || echo "")
+    if [ -n "$wm_size" ]; then
+        local w=${wm_size%x*}
+        local h=${wm_size#*x}
+        if [ "$w" -lt "$h" ]; then
+            WALLPAPER_SIZE="${h}x${w}"
+        else
+            WALLPAPER_SIZE="${w}x${h}"
+        fi
+        if [ "${h:-0}" -ge 2500 ] || [ "${w:-0}" -ge 2500 ]; then
+            XFCE_DPI="144"
+        else
+            XFCE_DPI="120"
+        fi
+        echo -e "  [*] Display : ${WHITE}${wm_size}${NC} -> XFCE DPI=${XFCE_DPI}, Wallpaper=${WALLPAPER_SIZE}"
+    fi
 
-    # --- Multi-DE selection (commented out for now) ---
-    # echo -e "${CYAN}Choose your Desktop Environment:${NC}"
-    # echo -e "  ${WHITE}1) XFCE4${NC}      — Fast, customizable (Recommended)"
-    # echo -e "  ${WHITE}2) LXQt${NC}       — Ultra lightweight"
-    # echo -e "  ${WHITE}3) MATE${NC}       — Classic, moderate weight"
-    # echo -e "  ${WHITE}4) KDE Plasma${NC} — Heavy, modern (needs strong GPU/RAM)"
-    # echo ""
-    # while true; do
-    #     read -p "Enter number (1-4) [default: 1]: " DE_INPUT
-    #     DE_INPUT=${DE_INPUT:-1}
-    #     if [[ "$DE_INPUT" =~ ^[1-4]$ ]]; then
-    #         DE_CHOICE="$DE_INPUT"; break
-    #     else
-    #         echo "Please enter 1, 2, 3, or 4."
-    #     fi
-    # done
-    # case $DE_CHOICE in
-    #     1) DE_NAME="XFCE4";;
-    #     2) DE_NAME="LXQt";;
-    #     3) DE_NAME="MATE";;
-    #     4) DE_NAME="KDE Plasma";;
-    # esac
-    # echo -e "\n${GREEN}[+] Selected: ${DE_NAME}${NC}"
+    if [ "${ANDROID_SDK:-0}" -ge 31 ] 2>/dev/null; then
+        echo -e "  ${YELLOW}[!] Android ${ANDROID_VERSION}: Ensure 'Disable child process restrictions' is ON${NC}"
+        echo -e "      ${YELLOW}in Developer Options so Android doesn't kill X11/PRoot sessions.${NC}"
+    fi
 
-    # ---- Username ----
-    SETUP_USERNAME="root"
-    echo -e "  ${GREEN}[+] Proot User set to: ${SETUP_USERNAME} (Default)${NC}"
+    echo ""
+    echo -e "  ${GREEN}[+] Desktop    : ${DE_NAME}${NC}"
+    echo -e "  ${GREEN}[+] Proot User : ${SETUP_USERNAME}${NC}"
     sleep 1
 }
 
-# ============== STEP 1: UPDATE ==============
+# ============== STEP 1: MIRRORS, RECOVERY & SYSTEM UPDATE ==============
 step_update() {
     update_progress
-    echo -e "${PURPLE}[Step ${CURRENT_STEP}/${TOTAL_STEPS}] Updating system packages...${NC}"
+    echo -e "${PURPLE}[Step ${CURRENT_STEP}/${TOTAL_STEPS}] Configuring fast mirrors, repairing dpkg & updating...${NC}"
     echo ""
-    (DEBIAN_FRONTEND=noninteractive apt-get update -y > /dev/null 2>&1) &
-    spinner $! "Updating package lists..."
-    (DEBIAN_FRONTEND=noninteractive apt-get upgrade -y -q \
-        -o Dpkg::Options::="--force-confold" > /dev/null 2>&1) &
-    spinner $! "Upgrading installed packages..."
+
+    run_logged "Pinning fast Cloudflare Termux mirror (IPv4)..." configure_fast_mirrors
+    run_logged "Checking & repairing interrupted packages..." repair_dpkg_state
+
+    # Remove incompatible legacy TUR mesa-zink or Adreno Turnip if previously installed on Mali
+    if [ "$GPU_DRIVER" != "freedreno" ]; then
+        if dpkg -s mesa-zink >/dev/null 2>&1 || dpkg -s mesa-vulkan-icd-freedreno >/dev/null 2>&1; then
+            run_logged "Removing incompatible Adreno/legacy mesa-zink packages..." \
+                apt_noninteractive remove -y mesa-zink mesa-vulkan-icd-freedreno mesa-zink-vulkan-icd-freedreno
+        fi
+    fi
+
+    run_logged "Updating package lists..." apt_noninteractive update -y
+    run_logged "Upgrading installed packages..." apt_noninteractive upgrade -y
 }
 
 # ============== STEP 2: REPOSITORIES ==============
 step_repos() {
     update_progress
-    echo -e "${PURPLE}[Step ${CURRENT_STEP}/${TOTAL_STEPS}] Adding repositories...${NC}"
+    echo -e "${PURPLE}[Step ${CURRENT_STEP}/${TOTAL_STEPS}] Adding repositories & refreshing indexes...${NC}"
     echo ""
+
     install_pkg "x11-repo" "X11 Repository"
     install_pkg "tur-repo" "TUR Repository"
+
+    # Re-pin x11.list / tur.list to reliable CDN mirrors and refresh indexes immediately
+    run_logged "Configuring fast X11 & TUR mirrors..." configure_fast_mirrors
+    run_logged "Refreshing package lists for X11 & TUR repos..." apt_noninteractive update -y
 }
 
 # ============== STEP 3: TERMUX-X11 ==============
 step_x11() {
     update_progress
-    echo -e "${PURPLE}[Step ${CURRENT_STEP}/${TOTAL_STEPS}] Installing Termux-X11...${NC}"
+    echo -e "${PURPLE}[Step ${CURRENT_STEP}/${TOTAL_STEPS}] Installing Termux-X11 & core X utilities...${NC}"
     echo ""
+
     install_pkg "termux-x11-nightly" "Termux-X11 Display Server"
     install_pkg "xorg-xrandr" "XRandR"
+    install_pkg "dbus" "D-Bus"
+    install_pkg "xclip" "XClip (clipboard support)"
 }
 
 # ============== STEP 4: DESKTOP ==============
@@ -192,6 +381,9 @@ step_desktop() {
     update_progress
     echo -e "${PURPLE}[Step ${CURRENT_STEP}/${TOTAL_STEPS}] Installing ${DE_NAME}...${NC}"
     echo ""
+
+    # Always install official mesa + matching libc++ before desktop packages
+    install_pkg "libc++ mesa" "Official Mesa & libc++"
 
     if [ "$DE_CHOICE" == "1" ]; then
         install_pkg "xfce4" "XFCE4 Desktop"
@@ -219,13 +411,25 @@ step_desktop() {
 # ============== STEP 5: GPU DRIVERS ==============
 step_gpu() {
     update_progress
-    echo -e "${PURPLE}[Step ${CURRENT_STEP}/${TOTAL_STEPS}] Installing GPU Acceleration...${NC}"
+    echo -e "${PURPLE}[Step ${CURRENT_STEP}/${TOTAL_STEPS}] Installing GPU Runtime (${GPU_DRIVER})...${NC}"
     echo ""
-    install_pkg "mesa-zink" "Mesa Zink Core"
-    if [ "$GPU_DRIVER" == "freedreno" ]; then
-        install_pkg "mesa-vulkan-icd-freedreno" "Turnip Adreno Driver"
+
+    # Official `mesa` (v26+) already provides llvmpipe, virpipe, and zink.
+    # Avoid legacy TUR `mesa-zink` (v22.0.5) which conflicts with and removes official `mesa`.
+    install_pkg "mesa libc++" "Official Mesa Core"
+    install_pkg "mesa-demos" "Mesa Demos (glxinfo / glxgears)"
+
+    if [ "$GPU_DRIVER" == "mali_virgl" ]; then
+        # ARM Mali (MediaTek/Exynos): VirGL + Google ANGLE (Vulkan & GLES backends)
+        install_pkg "angle-android" "Google ANGLE (Vulkan/GLES bridge)"
+        install_pkg "virglrenderer-android" "VirGL Renderer Android"
+        install_pkg "vulkan-loader-android" "Android Vulkan Loader"
+    elif [ "$GPU_DRIVER" == "freedreno" ]; then
+        install_pkg "mesa-vulkan-icd-freedreno" "Turnip Adreno Vulkan Driver"
+        install_pkg "vulkan-loader-android" "Android Vulkan Loader"
+    else
+        install_pkg "vulkan-loader-android" "Android Vulkan Loader"
     fi
-    install_pkg "vulkan-loader-android" "Vulkan Loader"
 }
 
 # ============== STEP 6: AUDIO ==============
@@ -239,7 +443,7 @@ step_audio() {
 # ============== STEP 7: APPS ==============
 step_apps() {
     update_progress
-    echo -e "${PURPLE}[Step ${CURRENT_STEP}/${TOTAL_STEPS}] Installing Apps...${NC}"
+    echo -e "${PURPLE}[Step ${CURRENT_STEP}/${TOTAL_STEPS}] Installing Core Apps & Tools...${NC}"
     echo ""
     install_pkg "firefox" "Firefox Browser"
     install_pkg "git" "Git"
@@ -248,9 +452,9 @@ step_apps() {
     install_pkg "imagemagick" "ImageMagick (wallpaper)"
     install_pkg "nodejs" "Node.js"
     install_pkg "openssh" "OpenSSH"
-    install_pkg "neofetch" "Neofetch"
+    install_pkg "fastfetch" "Fastfetch"
     install_pkg "htop" "htop"
-    install_pkg "code-oss" "VS Code (from TUR)"
+    install_pkg "code-oss" "VS Code (Code-OSS)"
 }
 
 # ============== STEP 8: PYTHON ==============
@@ -260,160 +464,211 @@ step_python() {
     echo ""
     install_pkg "python" "Python 3"
     install_pkg "python-pip" "pip"
-    echo -e "  [+] Python 3 installed"
 }
 
-# ============== STEP 9: PROOT ==============
+# ============== STEP 9: PROOT CONTAINER ==============
 step_proot() {
     update_progress
-    echo -e "${PURPLE}[Step ${CURRENT_STEP}/${TOTAL_STEPS}] Setting up Proot Container...${NC}"
+    echo -e "${PURPLE}[Step ${CURRENT_STEP}/${TOTAL_STEPS}] Setting up PRoot Container (${PROOT_LABEL})...${NC}"
     echo ""
 
-    install_pkg "proot-distro" "Proot-Distro Manager"
     install_pkg "proot" "PRoot"
+    install_pkg "proot-distro" "Proot-Distro Manager"
 
     echo ""
-    # ── Hardcoded to Ubuntu (DroidDesk default) ──
-    PROOT_DISTRO="ubuntu"
-    PROOT_LABEL="Ubuntu 22.04"
-    echo -e "${GREEN}[+] Proot distro: ${PROOT_LABEL} (default)${NC}"
+    echo -e "  ${GREEN}[+] Proot distro: ${PROOT_LABEL}${NC}"
 
-    # --- Multi-distro selection (commented out for now) ---
-    # echo -e "${CYAN}Choose a Linux distro for Proot:${NC}"
-    # echo -e "  ${WHITE}1) Ubuntu 22.04 LTS${NC}  (Recommended)"
-    # echo -e "  ${WHITE}2) Debian 12${NC}          (Minimal)"
-    # echo -e "  ${WHITE}3) Kali Linux${NC}         (Security/Pentesting)"
-    # echo ""
-    # while true; do
-    #     read -p "Enter number (1-3) [default: 1]: " PROOT_INPUT
-    #     PROOT_INPUT=${PROOT_INPUT:-1}
-    #     if [[ "$PROOT_INPUT" =~ ^[1-3]$ ]]; then break; fi
-    #     echo "Please enter 1, 2, or 3."
-    # done
-    # case $PROOT_INPUT in
-    #     1) PROOT_DISTRO="ubuntu";         PROOT_LABEL="Ubuntu 22.04";;
-    #     2) PROOT_DISTRO="debian";         PROOT_LABEL="Debian 12";;
-    #     3) PROOT_DISTRO="kali-nethunter"; PROOT_LABEL="Kali Linux";;
-    # esac
+    # Support both proot-distro 5.4+ (containers/<name>/rootfs) and legacy (installed-rootfs/<name>)
+    local pd_root=""
+    if [ -d "${TERMUX_PREFIX}/var/lib/proot-distro/containers/${PROOT_DISTRO}/rootfs/etc" ]; then
+        pd_root="${TERMUX_PREFIX}/var/lib/proot-distro/containers/${PROOT_DISTRO}/rootfs"
+    elif [ -d "${TERMUX_PREFIX}/var/lib/proot-distro/installed-rootfs/${PROOT_DISTRO}/etc" ]; then
+        pd_root="${TERMUX_PREFIX}/var/lib/proot-distro/installed-rootfs/${PROOT_DISTRO}"
+    fi
 
-    echo -e "\n${GREEN}[+] Installing ${PROOT_LABEL}...${NC}"
-    (proot-distro install "$PROOT_DISTRO" > /dev/null 2>&1) &
-    spinner $! "Downloading ${PROOT_LABEL} rootfs (may take a while)..."
+    if [ -n "$pd_root" ]; then
+        echo -e "  ${GREEN}[+] ${PROOT_LABEL} rootfs already installed at ${pd_root}${NC}"
+    else
+        run_logged "Downloading & extracting ${PROOT_LABEL} rootfs (may take a while)..." \
+            proot-distro install "$PROOT_DISTRO"
+    fi
 
-    echo -e "  [*] Bootstrapping ${PROOT_LABEL}..."
-    proot-distro login "$PROOT_DISTRO" -- bash -c "
-        export DEBIAN_FRONTEND=noninteractive
-        apt-get update -y -q > /dev/null 2>&1
-        apt-get install -y -q --no-install-recommends \
-            mesa-utils vulkan-tools \
-            libgl1-mesa-glx libvulkan1 libgles2 \
-            xfce4 xfce4-terminal dbus-x11 \
-            sudo curl wget git htop nano > /dev/null 2>&1
-    " 2>/dev/null || true
-    echo -e "  [+] ${PROOT_LABEL} ready."
+    # Bootstrap Ubuntu inside PRoot (Ubuntu 24.04/26.04 compatible packages)
+    local bootstrap_host
+    bootstrap_host=$(mktemp "${TERMUX_TMP}/dd_proot_boot.XXXXXX.sh")
+    local bootstrap_guest="/tmp/$(basename "$bootstrap_host")"
+    cat > "$bootstrap_host" << 'BOOTEOF'
+#!/bin/bash
+set -e
+export DEBIAN_FRONTEND=noninteractive
+mkdir -p /etc/apt/apt.conf.d
+echo 'APT::Sandbox::User "root";' > /etc/apt/apt.conf.d/99-disable-sandbox
+echo 'Acquire::ForceIPv4 "true";' > /etc/apt/apt.conf.d/99-force-ipv4
+apt-get -o Acquire::http::Timeout=25 -o Acquire::https::Timeout=25 update -y
+apt-get -o Acquire::http::Timeout=25 -o Acquire::https::Timeout=25 install -y --no-install-recommends \
+    ca-certificates \
+    mesa-utils libgl1 libglx-mesa0 libgl1-mesa-dri libegl1 libgles2 libvulkan1 \
+    dbus-x11 x11-xserver-utils \
+    sudo curl wget git htop nano
+BOOTEOF
+    chmod +x "$bootstrap_host"
+    run_logged "Bootstrapping ${PROOT_LABEL} packages (Mesa, D-Bus, tools)..." \
+        proot-distro login "$PROOT_DISTRO" --shared-tmp -- bash "$bootstrap_guest"
+    rm -f "$bootstrap_host"
 
-    # ---- Create named user with working sudo ----
-    echo -e "  [*] Creating proot user: ${SETUP_USERNAME} (with sudo)..."
-    proot-distro login "$PROOT_DISTRO" -- bash -c "
-        # Create user if not exists
-        id '$SETUP_USERNAME' > /dev/null 2>&1 || \
-            useradd -m -s /bin/bash '$SETUP_USERNAME'
+    # Configure user, prompt, and PRoot gpu-run helper
+    local usercfg_host
+    usercfg_host=$(mktemp "${TERMUX_TMP}/dd_proot_cfg.XXXXXX.sh")
+    local usercfg_guest="/tmp/$(basename "$usercfg_host")"
+    cat > "$usercfg_host" << 'CFGEOF'
+#!/bin/bash
+set -e
+SETUP_USERNAME="${1:-root}"
+if [ "$SETUP_USERNAME" = "root" ]; then
+    USER_HOME="/root"
+else
+    id "$SETUP_USERNAME" >/dev/null 2>&1 || useradd -m -s /bin/bash "$SETUP_USERNAME"
+    usermod -aG sudo "$SETUP_USERNAME" 2>/dev/null || true
+    USER_HOME="/home/$SETUP_USERNAME"
+fi
 
-        # Add to sudo group
-        usermod -aG sudo '$SETUP_USERNAME' 2>/dev/null || true
+mkdir -p /etc/sudoers.d "$USER_HOME"
+printf 'Defaults !requiretty\n%s ALL=(ALL) NOPASSWD: ALL\n' "$SETUP_USERNAME" > /etc/sudoers.d/proot-compat
+chmod 0440 /etc/sudoers.d/proot-compat
+chmod u+s /usr/bin/sudo 2>/dev/null || true
 
-        # Drop-in sudoers file (cleaner than editing /etc/sudoers directly)
-        # Defaults !requiretty  — allows sudo without a real terminal (proot)
-        # NOPASSWD            — no password prompt
-        mkdir -p /etc/sudoers.d
-        echo 'Defaults !requiretty' > /etc/sudoers.d/proot-compat
-        echo '$SETUP_USERNAME ALL=(ALL) NOPASSWD: ALL' >> /etc/sudoers.d/proot-compat
-        chmod 0440 /etc/sudoers.d/proot-compat
+if ! grep -q 'DROIDDESK_PROOT_RC' "$USER_HOME/.bashrc" 2>/dev/null; then
+    cat >> "$USER_HOME/.bashrc" << 'PBASH'
+# DROIDDESK_PROOT_RC
+export PS1='\[\033[01;32m\]\u@linux\[\033[00m\]:\[\033[01;34m\]\w\[\033[00m\]\$ '
+alias ll='ls -la --color=auto'
+alias update='apt update && apt upgrade -y'
+PBASH
+fi
 
-        # Ensure sudo binary has correct permissions (SETUID)
-        chmod u+s /usr/bin/sudo 2>/dev/null || true
-
-        # Nice coloured shell prompt
-        echo 'export PS1="\[\033[01;32m\]${SETUP_USERNAME}@linux\[\033[00m\]:\[\033[01;34m\]\w\[\033[00m\]\$ "' \
-            >> /home/'$SETUP_USERNAME'/.bashrc
-        # Useful aliases
-        echo 'alias ll="ls -la"' >> /home/'$SETUP_USERNAME'/.bashrc
-        echo 'alias update="sudo apt update && sudo apt upgrade -y"' >> /home/'$SETUP_USERNAME'/.bashrc
-    " 2>/dev/null || true
-    echo -e "  [+] Proot user '${SETUP_USERNAME}' created with passwordless sudo"
-
-    PROOT_BIN="/data/data/com.termux/files/usr/bin/proot-distro"
-    TERMUX_VK_ICD="/data/data/com.termux/files/usr/share/vulkan/icd.d"
-    TERMUX_LIB="/data/data/com.termux/files/usr/lib"
+cat > /usr/local/bin/gpu-run << 'PGPURUN'
+#!/bin/bash
+# Run a Linux GUI/3D app inside PRoot with Mali hardware acceleration via VirGL/ANGLE
+if [ $# -eq 0 ]; then
+    echo "Usage: gpu-run <command> [args...]"
+    echo "Example: gpu-run glxinfo -B"
+    exit 1
+fi
+if [ ! -S /tmp/.virgl_test ]; then
+    echo "[gpu-run] Warning: /tmp/.virgl_test not found (is start-x11.sh running?). Falling back to llvmpipe." >&2
+    export LIBGL_ALWAYS_SOFTWARE=1
+    export GALLIUM_DRIVER=llvmpipe
+    exec "$@"
+fi
+unset LIBGL_ALWAYS_SOFTWARE
+unset MESA_LOADER_DRIVER_OVERRIDE
+unset VK_ICD_FILENAMES
+export GALLIUM_DRIVER=virpipe
+export MESA_GL_VERSION_OVERRIDE=4.3COMPAT
+export MESA_GLES_VERSION_OVERRIDE=3.2
+export MESA_NO_ERROR=1
+exec "$@"
+PGPURUN
+chmod +x /usr/local/bin/gpu-run
+CFGEOF
+    chmod +x "$usercfg_host"
+    run_logged "Configuring ${PROOT_LABEL} user & Mali gpu-run helper..." \
+        proot-distro login "$PROOT_DISTRO" --shared-tmp -- bash "$usercfg_guest" "$SETUP_USERNAME"
+    rm -f "$usercfg_host"
 
     # ---- start-proot.sh ----
     cat > ~/start-proot.sh << PROOTEOF
 #!/data/data/com.termux/files/usr/bin/bash
-PROOT_DISTRO="$PROOT_DISTRO"
-PROOT_LABEL="$PROOT_LABEL"
-TERMUX_TMP="\${TMPDIR:-/data/data/com.termux/files/usr/tmp}"
+PROOT_DISTRO="${PROOT_DISTRO}"
+PROOT_LABEL="${PROOT_LABEL}"
+GPU_DRIVER="${GPU_DRIVER}"
+SETUP_USERNAME="${SETUP_USERNAME}"
+TERMUX_TMP="\${TMPDIR:-${TERMUX_PREFIX}/tmp}"
 
 echo ""
 echo "============================================="
-echo "  [*] Starting \$PROOT_LABEL"
+echo "  [*] Starting \${PROOT_LABEL} (PRoot)"
 echo "============================================="
 echo ""
 
-BINDS=""
-[ -d "\$TERMUX_TMP/.X11-unix" ] && BINDS="\$BINDS --bind \$TERMUX_TMP/.X11-unix:/tmp/.X11-unix"
-[ -d "/dev/dri" ]               && BINDS="\$BINDS --bind /dev/dri:/dev/dri"
-[ -e "/dev/kgsl-3d0" ]          && BINDS="\$BINDS --bind /dev/kgsl-3d0:/dev/kgsl-3d0"
-[ -d "${TERMUX_VK_ICD}" ]       && BINDS="\$BINDS --bind ${TERMUX_VK_ICD}:/usr/share/vulkan/icd.d.termux"
-[ -f "${TERMUX_LIB}/libvulkan.so" ] && \
-    BINDS="\$BINDS --bind ${TERMUX_LIB}/libvulkan.so:/usr/lib/aarch64-linux-gnu/libvulkan_termux.so"
+BINDS="--shared-tmp"
+if [ "\$GPU_DRIVER" = "freedreno" ] && [ -e "/dev/kgsl-3d0" ]; then
+    BINDS="\$BINDS --bind /dev/kgsl-3d0:/dev/kgsl-3d0"
+fi
 
-_RC=\$(mktemp /data/data/com.termux/files/usr/tmp/proot_rc.XXXX)
-cat > "\$_RC" << 'RCEOF'
+_RC_HOST=\$(mktemp "\${TERMUX_TMP}/proot_rc.XXXXXX")
+_RC_GUEST="/tmp/\$(basename "\$_RC_HOST")"
+
+cat > "\$_RC_HOST" << 'RCEOF'
+[ -f ~/.bashrc ] && source ~/.bashrc
 export DISPLAY=:0
+export PULSE_SERVER=127.0.0.1
+export XDG_RUNTIME_DIR=/tmp
+export NO_AT_BRIDGE=1
+export GTK_A11Y=none
 export MESA_NO_ERROR=1
-export MESA_GL_VERSION_OVERRIDE=4.6
-export MESA_GLES_VERSION_OVERRIDE=3.2
-export GALLIUM_DRIVER=zink
-export MESA_LOADER_DRIVER_OVERRIDE=zink
-export TU_DEBUG=noconform
-export ZINK_DESCRIPTORS=lazy
-export MESA_VK_WSI_PRESENT_MODE=immediate
-[ -f /usr/share/vulkan/icd.d.termux/freedreno_icd.aarch64.json ] && \
-    export VK_ICD_FILENAMES=/usr/share/vulkan/icd.d.termux/freedreno_icd.aarch64.json
-export XDG_DATA_DIRS=/usr/share:/usr/local/share:\${XDG_DATA_DIRS}
-export PS1="\[\033[01;32m\]$SETUP_USERNAME@linux\[\033[00m\]:\[\033[01;34m\]\w\[\033[00m\]\$ "
-echo ""
-echo " User: $SETUP_USERNAME | GPU: GALLIUM=\${GALLIUM_DRIVER}"
-echo " Type 'exit' to leave proot."
-echo ""
 RCEOF
 
-proot-distro login "\$PROOT_DISTRO" \$BINDS --user root -- bash --rcfile "\$_RC"
-rm -f "\$_RC"
+if [ "\$GPU_DRIVER" = "mali_virgl" ]; then
+    cat >> "\$_RC_HOST" << 'MALIRCEOF'
+# Safe software rendering by default; use 'gpu-run <app>' for Mali VirGL/ANGLE 3D!
+export LIBGL_ALWAYS_SOFTWARE=1
+export GALLIUM_DRIVER=llvmpipe
+echo "  GPU: ARM Mali (default: llvmpipe | 3D accel: 'gpu-run <app>')"
+MALIRCEOF
+elif [ "\$GPU_DRIVER" = "freedreno" ]; then
+    cat >> "\$_RC_HOST" << 'ADRENORCEOF'
+export GALLIUM_DRIVER=zink
+export MESA_GL_VERSION_OVERRIDE=4.6
+export MESA_GLES_VERSION_OVERRIDE=3.2
+export TU_DEBUG=noconform
+echo "  GPU: Qualcomm Adreno (Zink)"
+ADRENORCEOF
+else
+    cat >> "\$_RC_HOST" << 'SWRCEOF'
+export LIBGL_ALWAYS_SOFTWARE=1
+export GALLIUM_DRIVER=llvmpipe
+echo "  GPU: Software (llvmpipe)"
+SWRCEOF
+fi
+
+cat >> "\$_RC_HOST" << 'FOOTEOF'
+echo "  Audio: PULSE_SERVER=127.0.0.1 | Display: DISPLAY=:0"
+echo "  Type 'exit' to leave PRoot."
+echo ""
+FOOTEOF
+
+proot-distro login "\$PROOT_DISTRO" \$BINDS --user "\$SETUP_USERNAME" -- bash --rcfile "\$_RC_GUEST"
+rm -f "\$_RC_HOST"
 PROOTEOF
     chmod +x ~/start-proot.sh
-    echo -e "  [+] Created ~/start-proot.sh"
+    echo -e "  ${GREEN}[+]${NC} Created ~/start-proot.sh"
 
-    # ---- proot-menu-sync.sh (v3 — embedded) ----
+    # ---- proot-menu-sync.sh (v4 — proot-distro 5.4+ & Mali aware) ----
     cat > ~/proot-menu-sync.sh << 'SYNCEOF'
 #!/data/data/com.termux/files/usr/bin/bash
 # ============================================================
-#  Proot App Menu Bridge v3
-#  Syncs proot .desktop files into native XFCE menu.
-#  Fixes: $TMPDIR log path, runtime X11 bind, dbus-run-session,
-#         Blender libvulkan auto-detect, LibreOffice --norestore
+#  Proot App Menu Bridge v4 (Mali & proot-distro 5.x compatible)
+#  Syncs proot .desktop files into native Termux XFCE menu.
 # ============================================================
 
 PROOT_DISTRO="${1:-ubuntu}"
-PROOT_BIN="/data/data/com.termux/files/usr/bin/proot-distro"
-PROOT_ROOTFS="/data/data/com.termux/files/usr/var/lib/proot-distro/installed-rootfs/$PROOT_DISTRO"
+TERMUX_PREFIX="${PREFIX:-/data/data/com.termux/files/usr}"
+PROOT_BIN="${TERMUX_PREFIX}/bin/proot-distro"
+TERMUX_TMP="${TMPDIR:-${TERMUX_PREFIX}/tmp}"
+
+if [ -d "${TERMUX_PREFIX}/var/lib/proot-distro/containers/${PROOT_DISTRO}/rootfs" ]; then
+    PROOT_ROOTFS="${TERMUX_PREFIX}/var/lib/proot-distro/containers/${PROOT_DISTRO}/rootfs"
+else
+    PROOT_ROOTFS="${TERMUX_PREFIX}/var/lib/proot-distro/installed-rootfs/${PROOT_DISTRO}"
+fi
+
 PROOT_APPS="$PROOT_ROOTFS/usr/share/applications"
 BRIDGE_DIR="$HOME/.local/share/applications/proot-bridge"
 WRAPPER_DIR="$HOME/.local/share/proot-wrappers"
-TERMUX_TMP="${TMPDIR:-/data/data/com.termux/files/usr/tmp}"
 
 if [ ! -f "$PROOT_BIN" ]; then
-    echo "[!] proot-distro not found. pkg install proot-distro"
+    echo "[!] proot-distro not found. Run: pkg install proot-distro"
     exit 1
 fi
 if [ ! -d "$PROOT_ROOTFS" ]; then
@@ -421,19 +676,15 @@ if [ ! -d "$PROOT_ROOTFS" ]; then
     exit 1
 fi
 if [ ! -d "$PROOT_APPS" ]; then
-    echo "[!] No proot apps yet. proot-distro login $PROOT_DISTRO -- apt install <pkg>"
+    echo "[!] No proot apps yet. Run: proot-distro login $PROOT_DISTRO -- apt install <pkg>"
     exit 0
 fi
 
 mkdir -p "$BRIDGE_DIR" "$WRAPPER_DIR"
 
-HAS_GPU="software"
-[ -d "/dev/dri" ] && HAS_GPU="zink"
-
-# Ensure dbus-x11 in proot
-if ! "$PROOT_BIN" login "$PROOT_DISTRO" -- which dbus-run-session > /dev/null 2>&1; then
+if ! "$PROOT_BIN" login "$PROOT_DISTRO" -- which dbus-run-session >/dev/null 2>&1; then
     echo "[*] Installing dbus-x11 in proot..."
-    "$PROOT_BIN" login "$PROOT_DISTRO" -- apt-get install -y -q dbus-x11 > /dev/null 2>&1
+    "$PROOT_BIN" login "$PROOT_DISTRO" -- apt-get install -y -q dbus-x11 >/dev/null 2>&1 || true
 fi
 
 SYNCED=0
@@ -464,53 +715,47 @@ for desktop_file in "$PROOT_APPS"/*.desktop; do
     CLEAN_EXEC=$(echo "$ORIGINAL_EXEC" | sed 's/ %[a-zA-Z]//g; s/%[a-zA-Z]//g')
 
     APP_CMD="$CLEAN_EXEC"
-    EXTRA_ENV=""
+    USE_GPU_RUN="false"
 
-    echo "$appname" | grep -qi "libreoffice\|soffice" && \
+    if echo "$appname" | grep -qiE "libreoffice|soffice"; then
         APP_CMD="$CLEAN_EXEC --norestore --nofirststartwizard"
+    fi
+    if echo "$appname" | grep -qiE "blender|glmark|supertux|minetest|luanti|godot"; then
+        USE_GPU_RUN="true"
+    fi
 
-    if echo "$appname" | grep -qi "blender"; then
-        APP_CMD="$CLEAN_EXEC"
-        if "$PROOT_BIN" login "$PROOT_DISTRO" -- \
-                ldconfig -p 2>/dev/null | grep -q "libvulkan.so.1"; then
-            EXTRA_ENV="export GALLIUM_DRIVER=zink; export MESA_GL_VERSION_OVERRIDE=4.6;"
-            echo "  [+] Blender: Zink GPU mode"
-        else
-            EXTRA_ENV="export LIBGL_ALWAYS_SOFTWARE=1; export GALLIUM_DRIVER=llvmpipe; export MESA_GL_VERSION_OVERRIDE=4.5;"
-            echo "  [!] Blender: Software mode (install libvulkan1 in proot for GPU)"
-        fi
+    if [ "$USE_GPU_RUN" = "true" ]; then
+        PROOT_LAUNCH_CMD="if [ -x /usr/local/bin/gpu-run ]; then dbus-run-session /usr/local/bin/gpu-run $APP_CMD; else dbus-run-session $APP_CMD; fi"
+    else
+        PROOT_LAUNCH_CMD="export LIBGL_ALWAYS_SOFTWARE=1 GALLIUM_DRIVER=llvmpipe; dbus-run-session $APP_CMD"
     fi
 
     cat > "$wrapper" << WRAPEOF
 #!/data/data/com.termux/files/usr/bin/bash
-PROOT_BIN="$PROOT_BIN"
-PROOT_DISTRO="$PROOT_DISTRO"
-TERMUX_TMP="\${TMPDIR:-/data/data/com.termux/files/usr/tmp}"
+PROOT_BIN="${PROOT_BIN}"
+PROOT_DISTRO="${PROOT_DISTRO}"
+TERMUX_TMP="\${TMPDIR:-${TERMUX_PREFIX}/tmp}"
 LOG="\$TERMUX_TMP/proot-${appname}.log"
 
-BINDS=""
-X11_DIR="\$TERMUX_TMP/.X11-unix"
-[ -d "\$X11_DIR" ]     && BINDS="\$BINDS --bind \$X11_DIR:/tmp/.X11-unix"
-[ -d "/dev/dri" ]      && BINDS="\$BINDS --bind /dev/dri:/dev/dri"
-[ -e "/dev/kgsl-3d0" ] && BINDS="\$BINDS --bind /dev/kgsl-3d0:/dev/kgsl-3d0"
-
 {
-echo "[+] Launching $appname at \$(date)"
-echo "    X11=\$X11_DIR  BINDS=\$BINDS"
-\$PROOT_BIN login "\$PROOT_DISTRO" \$BINDS -- /bin/bash -c "
+echo "[+] Launching ${appname} at \$(date)"
+"\$PROOT_BIN" login "\$PROOT_DISTRO" --shared-tmp -- /bin/bash -s << 'PROOTCMD'
 export DISPLAY=:0
+export PULSE_SERVER=127.0.0.1
 export XDG_RUNTIME_DIR=/tmp
+export NO_AT_BRIDGE=1
+export GTK_A11Y=none
 export MESA_NO_ERROR=1
-$EXTRA_ENV
-dbus-run-session $APP_CMD
-"
+${PROOT_LAUNCH_CMD}
+PROOTCMD
 EXIT_CODE=\$?
 echo "Exit: \$EXIT_CODE at \$(date)"
 } > "\$LOG" 2>&1
 
-[ \$EXIT_CODE -ne 0 ] && \
-    xfce4-terminal --title="$appname error" \
-        -e "bash -c 'cat \$LOG; echo; read -p \"Press Enter\"'" &
+if [ "\$EXIT_CODE" -ne 0 ]; then
+    xfce4-terminal --title="${appname} error" \
+        -e "bash -c 'cat \"\$LOG\"; echo; read -p \"Press Enter\"'" &
+fi
 WRAPEOF
     chmod +x "$wrapper"
 
@@ -523,34 +768,38 @@ WRAPEOF
     echo "NoDisplay=false" >> "$output"
 
     APP_NAME=$(grep "^Name=" "$output" | head -1 | sed 's/^Name=//')
-    [[ "$APP_NAME" != \[P\]* ]] && sed -i "s|^Name=.*|Name=[P] $APP_NAME|" "$output"
+    if [[ "$APP_NAME" != \[P\]* ]]; then
+        ESCAPED_NAME=$(printf '%s\n' "$APP_NAME" | sed 's/[&|\\]/\\&/g')
+        sed -i "0,/^Name=/{s|^Name=.*|Name=[P] ${ESCAPED_NAME}|}" "$output"
+    fi
     SYNCED=$((SYNCED + 1))
 done
 
 echo "[+] Bridge: $SYNCED synced, $REMOVED removed."
-echo "    Logs: \$TERMUX_TMP/proot-<appname>.log"
-echo "    Re-run after new installs: bash ~/proot-menu-sync.sh"
+echo "    Rootfs: $PROOT_ROOTFS"
+echo "    Logs  : \$TERMUX_TMP/proot-<appname>.log"
 
-pgrep -x "xfce4-panel" > /dev/null 2>&1 && xfce4-panel --restart > /dev/null 2>&1 &
-pgrep -x "xfdesktop"   > /dev/null 2>&1 && { sleep 1; xfdesktop --reload > /dev/null 2>&1 & }
+pgrep -x "xfce4-panel" >/dev/null 2>&1 && (xfce4-panel --restart >/dev/null 2>&1 &)
+pgrep -x "xfdesktop"   >/dev/null 2>&1 && (sleep 1; xfdesktop --reload >/dev/null 2>&1 &)
 SYNCEOF
     chmod +x ~/proot-menu-sync.sh
-    echo -e "  [+] Created ~/proot-menu-sync.sh"
+    echo -e "  ${GREEN}[+]${NC} Created ~/proot-menu-sync.sh"
 
-    # Run once during install
-    bash ~/proot-menu-sync.sh "$PROOT_DISTRO" 2>/dev/null || true
+    bash ~/proot-menu-sync.sh "$PROOT_DISTRO" >> "$LOG_FILE" 2>&1 || true
 }
 
-# ============== STEP 10: LAUNCHERS ==============
+# ============== STEP 10: LAUNCHERS & GPU HELPERS ==============
 step_launchers() {
     update_progress
-    echo -e "${PURPLE}[Step ${CURRENT_STEP}/${TOTAL_STEPS}] Creating Startup Scripts...${NC}"
+    echo -e "${PURPLE}[Step ${CURRENT_STEP}/${TOTAL_STEPS}] Creating Startup Scripts & GPU Helpers...${NC}"
     echo ""
 
-    mkdir -p ~/.config ~/.vnc
+    mkdir -p ~/.config ~/.vnc ~/bin
 
-    # GPU env config
-    cat > ~/.config/linux-gpu.sh << EOF
+    # ---- GPU environment config (device-specific) ----
+    if [ "$GPU_DRIVER" = "freedreno" ]; then
+        cat > ~/.config/linux-gpu.sh << EOF
+# Qualcomm Adreno: Turnip + Zink hardware acceleration
 export MESA_NO_ERROR=1
 export MESA_GL_VERSION_OVERRIDE=4.6
 export MESA_GLES_VERSION_OVERRIDE=3.2
@@ -559,118 +808,269 @@ export MESA_LOADER_DRIVER_OVERRIDE=zink
 export TU_DEBUG=noconform
 export MESA_VK_WSI_PRESENT_MODE=immediate
 export ZINK_DESCRIPTORS=lazy
-export XDG_DATA_DIRS=/data/data/com.termux/files/usr/share:\${XDG_DATA_DIRS}
-export XDG_CONFIG_DIRS=/data/data/com.termux/files/usr/etc/xdg:\${XDG_CONFIG_DIRS}
+[ -f "${TERMUX_PREFIX}/share/vulkan/icd.d/freedreno_icd.aarch64.json" ] && \\
+    export VK_ICD_FILENAMES="${TERMUX_PREFIX}/share/vulkan/icd.d/freedreno_icd.aarch64.json"
+export NO_AT_BRIDGE=1
+export GTK_A11Y=none
+export XDG_DATA_DIRS="${TERMUX_PREFIX}/share:\${XDG_DATA_DIRS}"
+export XDG_CONFIG_DIRS="${TERMUX_PREFIX}/etc/xdg:\${XDG_CONFIG_DIRS}"
 EOF
-
-    if [ "$DE_CHOICE" == "4" ]; then
-        echo "export KWIN_COMPOSE=O2ES" >> ~/.config/linux-gpu.sh
-        mkdir -p ~/.config/plasma-workspace/env
-        cat > ~/.config/plasma-workspace/env/xdg_fix.sh << 'EOF'
-#!/data/data/com.termux/files/usr/bin/bash
-export XDG_DATA_DIRS=/data/data/com.termux/files/usr/share:${XDG_DATA_DIRS}
-export XDG_CONFIG_DIRS=/data/data/com.termux/files/usr/etc/xdg:${XDG_CONFIG_DIRS}
+    else
+        # ARM Mali (MediaTek Dimensity / Exynos) & generic GPUs:
+        # Keep XFCE4 shell rock-solid on official Mesa llvmpipe, and run 3D apps
+        # with Mali VirGL + ANGLE acceleration via 'gpu-run <app>'.
+        cat > ~/.config/linux-gpu.sh << EOF
+# ARM Mali / Non-Adreno: stable llvmpipe for XFCE4 desktop shell
+# Use 'gpu-run <app>' for on-demand Mali hardware acceleration via VirGL + ANGLE!
+export LIBGL_ALWAYS_SOFTWARE=1
+export MESA_LOADER_DRIVER_OVERRIDE=swrast
+export GALLIUM_DRIVER=llvmpipe
+export MESA_NO_ERROR=1
+export NO_AT_BRIDGE=1
+export GTK_A11Y=none
+export XDG_DATA_DIRS="${TERMUX_PREFIX}/share:\${XDG_DATA_DIRS}"
+export XDG_CONFIG_DIRS="${TERMUX_PREFIX}/etc/xdg:\${XDG_CONFIG_DIRS}"
 EOF
-        chmod +x ~/.config/plasma-workspace/env/xdg_fix.sh
     fi
 
+    # ---- Native Termux gpu-run helper for Mali VirGL/ANGLE 3D ----
+    cat > "${TERMUX_PREFIX}/bin/gpu-run" << GPUEOF
+#!/data/data/com.termux/files/usr/bin/bash
+# Run any native Termux OpenGL/3D app with Mali hardware acceleration via VirGL + ANGLE
+TERMUX_TMP="\${TMPDIR:-${TERMUX_PREFIX}/tmp}"
+VIRGL_SOCK="\${TERMUX_TMP}/.virgl_test"
+
+if [ \$# -eq 0 ]; then
+    echo "Usage: gpu-run <command> [args...]"
+    echo "Examples:"
+    echo "  gpu-run glxinfo -B"
+    echo "  gpu-run glxgears"
+    echo "  gpu-run firefox"
+    exit 1
+fi
+
+if [ "${GPU_DRIVER}" = "freedreno" ]; then
+    exec "\$@"
+fi
+
+if [ ! -S "\$VIRGL_SOCK" ]; then
+    echo "[gpu-run] VirGL server not running (socket \$VIRGL_SOCK missing)." >&2
+    echo "[gpu-run] Start it with: virgl_test_server_android --angle-vulkan &" >&2
+    echo "[gpu-run] Falling back to llvmpipe software rendering." >&2
+    export LIBGL_ALWAYS_SOFTWARE=1
+    export MESA_LOADER_DRIVER_OVERRIDE=swrast
+    export GALLIUM_DRIVER=llvmpipe
+    exec "\$@"
+fi
+
+unset LIBGL_ALWAYS_SOFTWARE
+unset MESA_LOADER_DRIVER_OVERRIDE
+unset VK_ICD_FILENAMES
+export GALLIUM_DRIVER=virpipe
+export MESA_GL_VERSION_OVERRIDE=4.3COMPAT
+export MESA_GLES_VERSION_OVERRIDE=3.2
+export MESA_NO_ERROR=1
+exec "\$@"
+GPUEOF
+    chmod +x "${TERMUX_PREFIX}/bin/gpu-run"
+    echo -e "  ${GREEN}[+]${NC} Created gpu-run command (Mali VirGL/ANGLE wrapper)"
+
     case $DE_CHOICE in
-        1) EXEC_CMD="exec startxfce4"
-           KILL_CMD="pkill -9 xfce4-session 2>/dev/null";;
-        2) EXEC_CMD="exec startlxqt"
+        1) EXEC_CMD="exec dbus-launch --exit-with-session xfce4-session"
+           KILL_CMD="pkill -9 xfce4-session 2>/dev/null; pkill -9 xfwm4 2>/dev/null; pkill -9 xfdesktop 2>/dev/null";;
+        2) EXEC_CMD="exec dbus-launch --exit-with-session startlxqt"
            KILL_CMD="pkill -9 lxqt-session 2>/dev/null";;
-        3) EXEC_CMD="exec mate-session"
+        3) EXEC_CMD="exec dbus-launch --exit-with-session mate-session"
            KILL_CMD="pkill -9 mate-session 2>/dev/null";;
-        4) EXEC_CMD="(sleep 5 && pkill -9 plasmashell && plasmashell) > /dev/null 2>&1 &
-exec startplasma-x11"
+        4) EXEC_CMD="exec dbus-launch --exit-with-session startplasma-x11"
            KILL_CMD="pkill -9 startplasma-x11 2>/dev/null; pkill -9 kwin_x11 2>/dev/null";;
     esac
 
     # ---- start-x11.sh ----
     cat > ~/start-x11.sh << LAUNCHEREOF
 #!/data/data/com.termux/files/usr/bin/bash
+TERMUX_PREFIX="\${PREFIX:-${TERMUX_PREFIX}}"
+TERMUX_TMP="\${TMPDIR:-\${TERMUX_PREFIX}/tmp}"
+GPU_DRIVER="${GPU_DRIVER}"
+
 echo ""
 echo "=============================================="
 echo "  [*] Starting ${DE_NAME} via Termux-X11..."
+echo "      GPU profile: \${GPU_DRIVER}"
 echo "=============================================="
 echo ""
-source ~/.config/linux-gpu.sh 2>/dev/null
 
-# Override Android's u0_a281 with the custom username
-# XFCE panel reads USER/LOGNAME for all user-facing displays
-export USER="$SETUP_USERNAME"
-export LOGNAME="$SETUP_USERNAME"
+source ~/.config/linux-gpu.sh 2>/dev/null || true
+
+export USER="${SETUP_USERNAME}"
+export LOGNAME="${SETUP_USERNAME}"
 export HOSTNAME="android-linux"
 export HOST="android-linux"
+export XDG_RUNTIME_DIR="\$TERMUX_TMP"
 
-pkill -9 -f "termux.x11" 2>/dev/null
-pkill -9 -f "Xvnc" 2>/dev/null
-${KILL_CMD}
-pkill -9 -f "dbus" 2>/dev/null
+# Clean up stale sessions & sockets
+pkill -9 -f "termux.x11" 2>/dev/null || true
+pkill -9 -f "virgl_test_server" 2>/dev/null || true
+pkill -9 -f "Xvnc" 2>/dev/null || true
+${KILL_CMD} || true
+pkill -9 -f "dbus-daemon" 2>/dev/null || true
+rm -f "\$TERMUX_TMP"/.xfsm-ICE-* "\$TERMUX_TMP/.virgl_test" 2>/dev/null || true
 
+# ---- Start PulseAudio (AAudio on modern Android, OpenSL ES fallback) ----
+limit_cmd() {
+    if command -v timeout >/dev/null 2>&1; then timeout "\$@"; else shift; "\$@"; fi
+}
 unset PULSE_SERVER
-pulseaudio --kill 2>/dev/null
-sleep 0.5
-echo "[*] Starting audio..."
-pulseaudio --start --exit-idle-time=-1
-sleep 1
-pactl load-module module-native-protocol-tcp auth-ip-acl=127.0.0.1 auth-anonymous=1 2>/dev/null
+pkill -9 -x pulseaudio 2>/dev/null || true
+sleep 0.3
+echo "[*] Starting PulseAudio..."
+limit_cmd 10 pulseaudio --start --exit-idle-time=-1 --load="module-aaudio-sink" >/dev/null 2>&1 || true
+if ! limit_cmd 2 pactl list short sinks 2>/dev/null | grep -qiE "aaudio|sles"; then
+    pkill -9 -x pulseaudio 2>/dev/null || true
+    limit_cmd 10 pulseaudio --start --exit-idle-time=-1 >/dev/null 2>&1 || true
+fi
+limit_cmd 3 pactl load-module module-native-protocol-tcp auth-ip-acl=127.0.0.1 auth-anonymous=1 >/dev/null 2>&1 || true
 export PULSE_SERVER=127.0.0.1
 
+# ---- Start VirGL + ANGLE server for Mali GPU acceleration ----
+# Override backend if desired: VIRGL_BACKEND=angle-vulkan|angle-gl|native|off bash ~/start-x11.sh
+if [ "\$GPU_DRIVER" = "mali_virgl" ] && command -v virgl_test_server_android >/dev/null 2>&1; then
+    VIRGL_LOG="\$TERMUX_TMP/virgl.log"
+    VIRGL_CHOICE="\${VIRGL_BACKEND:-auto}"
+    start_virgl() {
+        local flag="\$1"
+        rm -f "\$TERMUX_TMP/.virgl_test"
+        if [ -n "\$flag" ]; then
+            env -u LIBGL_ALWAYS_SOFTWARE -u MESA_LOADER_DRIVER_OVERRIDE -u GALLIUM_DRIVER virgl_test_server_android "\$flag" > "\$VIRGL_LOG" 2>&1 &
+        else
+            env -u LIBGL_ALWAYS_SOFTWARE -u MESA_LOADER_DRIVER_OVERRIDE -u GALLIUM_DRIVER virgl_test_server_android > "\$VIRGL_LOG" 2>&1 &
+        fi
+        local vpid=\$!
+        for _ in 1 2 3 4 5 6 7 8 9 10; do
+            if [ -S "\$TERMUX_TMP/.virgl_test" ] && kill -0 "\$vpid" 2>/dev/null; then
+                return 0
+            fi
+            kill -0 "\$vpid" 2>/dev/null || return 1
+            sleep 0.15
+        done
+        kill -9 "\$vpid" 2>/dev/null || true
+        return 1
+    }
+
+    case "\$VIRGL_CHOICE" in
+        off)
+            echo "[*] VirGL disabled (VIRGL_BACKEND=off)"
+            ;;
+        angle-vulkan)
+            start_virgl "--angle-vulkan" && echo "[+] VirGL ready (ANGLE Vulkan -> Mali)" || echo "[!] VirGL --angle-vulkan failed (see \$VIRGL_LOG)"
+            ;;
+        angle-gl)
+            start_virgl "--angle-gl" && echo "[+] VirGL ready (ANGLE GLES -> Mali)" || echo "[!] VirGL --angle-gl failed (see \$VIRGL_LOG)"
+            ;;
+        native)
+            start_virgl "" && echo "[+] VirGL ready (Native Android GLES -> Mali)" || echo "[!] VirGL native failed (see \$VIRGL_LOG)"
+            ;;
+        *)
+            echo "[*] Starting VirGL 3D server for Mali (ANGLE Vulkan -> GLES fallback)..."
+            if start_virgl "--angle-vulkan"; then
+                echo "[+] VirGL ready (ANGLE Vulkan -> Mali). Use 'gpu-run <app>' for 3D!"
+            elif start_virgl "--angle-gl"; then
+                echo "[+] VirGL ready (ANGLE GLES -> Mali). Use 'gpu-run <app>' for 3D!"
+            elif start_virgl ""; then
+                echo "[+] VirGL ready (Native GLES -> Mali). Use 'gpu-run <app>' for 3D!"
+            else
+                echo "[!] VirGL could not start (see \$VIRGL_LOG). Desktop will still run on llvmpipe."
+            fi
+            ;;
+    esac
+fi
+
+# ---- Start Termux-X11 ----
 echo "[*] Starting Termux-X11 on :0..."
-termux-x11 :0 -ac &
-sleep 3
+termux-x11 :0 -ac > "\$TERMUX_TMP/termux-x11.log" 2>&1 &
+
+X11_READY=0
+for _ in \$(seq 1 40); do
+    if [ -S "\$TERMUX_TMP/.X11-unix/X0" ]; then
+        X11_READY=1
+        break
+    fi
+    sleep 0.25
+done
+if [ "\$X11_READY" -ne 1 ]; then
+    echo "[!] Warning: Termux-X11 socket did not appear within 10s (check \$TERMUX_TMP/termux-x11.log)"
+fi
 export DISPLAY=:0
 
-# Sync proot apps into menu (background, non-blocking)
-[ -f ~/proot-menu-sync.sh ] && bash ~/proot-menu-sync.sh > /dev/null 2>&1 &
+# Bring Termux:X11 app to foreground if available
+am start --user 0 -n com.termux.x11/com.termux.x11.MainActivity >/dev/null 2>&1 || true
+
+# Sync proot apps into XFCE menu (background, non-blocking)
+[ -f ~/proot-menu-sync.sh ] && (bash ~/proot-menu-sync.sh >/dev/null 2>&1 &)
 
 echo "----------------------------------------------"
 echo "  [*] Open the Termux-X11 app to see desktop"
+echo "  [*] For Mali 3D accel: gpu-run <app>"
 echo "----------------------------------------------"
 echo ""
 ${EXEC_CMD}
 LAUNCHEREOF
     chmod +x ~/start-x11.sh
-    echo -e "  [+] Created ~/start-x11.sh"
+    echo -e "  ${GREEN}[+]${NC} Created ~/start-x11.sh"
 
     # ---- stop-linux.sh ----
     cat > ~/stop-linux.sh << STOPEOF
 #!/data/data/com.termux/files/usr/bin/bash
-echo "Stopping all sessions..."
-pkill -9 -f "termux.x11" 2>/dev/null
-vncserver -kill :1 2>/dev/null
-pkill -9 -f "Xvnc" 2>/dev/null
-pkill -9 -f "pulseaudio" 2>/dev/null
-${KILL_CMD}
-pkill -9 -f "dbus" 2>/dev/null
-rm -f /tmp/.X1-lock /tmp/.X11-unix/X1 2>/dev/null
+TERMUX_TMP="\${TMPDIR:-${TERMUX_PREFIX}/tmp}"
+echo "Stopping all Linux desktop sessions..."
+pkill -9 -f "termux.x11" 2>/dev/null || true
+pkill -9 -f "virgl_test_server" 2>/dev/null || true
+vncserver -kill :1 2>/dev/null || true
+pkill -9 -f "Xvnc" 2>/dev/null || true
+pkill -9 -x "pulseaudio" 2>/dev/null || true
+${KILL_CMD} || true
+pkill -9 -f "dbus-daemon" 2>/dev/null || true
+rm -f "\$TERMUX_TMP/.X1-lock" "\$TERMUX_TMP/.X11-unix/X1" "\$TERMUX_TMP/.virgl_test" "\$TERMUX_TMP"/.xfsm-ICE-* 2>/dev/null || true
 echo "Done."
 STOPEOF
     chmod +x ~/stop-linux.sh
-    echo -e "  [+] Created ~/stop-linux.sh"
+    echo -e "  ${GREEN}[+]${NC} Created ~/stop-linux.sh"
 }
 
 # ============== STEP 11: XFCE MODERN THEME ==============
 step_theme_xfce() {
     update_progress
-    echo -e "${PURPLE}[Step ${CURRENT_STEP}/${TOTAL_STEPS}] Configuring Modern XFCE Theme...${NC}"
+    echo -e "${PURPLE}[Step ${CURRENT_STEP}/${TOTAL_STEPS}] Configuring Modern HiDPI XFCE Theme...${NC}"
     echo ""
 
     mkdir -p ~/.config/xfce4/xfconf/xfce-perchannel-xml \
              ~/.config/autostart \
+             ~/.config/fontconfig/conf.d \
              ~/.local/share/themes
 
-    # ---- GTK + Font settings (xsettings.xml) ----
-    cat > ~/.config/xfce4/xfconf/xfce-perchannel-xml/xsettings.xml << 'XSEOF'
+    # Fix Android proportional font fallback for "monospace" in terminals
+    cat > ~/.config/fontconfig/conf.d/60-droiddesk-monospace.conf << 'FCEOF'
+<?xml version="1.0"?>
+<!DOCTYPE fontconfig SYSTEM "fonts.dtd">
+<fontconfig>
+  <alias binding="strong">
+    <family>monospace</family>
+    <prefer><family>DejaVu Sans Mono</family></prefer>
+  </alias>
+</fontconfig>
+FCEOF
+
+    # ---- GTK + HiDPI Font settings (xsettings.xml) ----
+    cat > ~/.config/xfce4/xfconf/xfce-perchannel-xml/xsettings.xml << XSEOF
 <?xml version="1.0" encoding="UTF-8"?>
 <channel name="xsettings" version="1.0">
   <property name="Net" type="empty">
     <property name="ThemeName" type="string" value="Adwaita-dark"/>
     <property name="IconThemeName" type="string" value="Adwaita"/>
+    <property name="CursorSize" type="int" value="32"/>
   </property>
   <property name="Xft" type="empty">
-    <property name="DPI" type="int" value="96"/>
+    <property name="DPI" type="int" value="${XFCE_DPI}"/>
     <property name="Antialias" type="int" value="1"/>
     <property name="Hinting" type="int" value="1"/>
     <property name="HintStyle" type="string" value="hintslight"/>
@@ -678,7 +1078,8 @@ step_theme_xfce() {
   </property>
   <property name="Gtk" type="empty">
     <property name="FontName" type="string" value="Sans 11"/>
-    <property name="MonospaceFontName" type="string" value="Monospace 10"/>
+    <property name="MonospaceFontName" type="string" value="DejaVu Sans Mono 11"/>
+    <property name="CursorThemeSize" type="int" value="32"/>
     <property name="DecorationLayout" type="string" value="menu:minimize,maximize,close"/>
     <property name="MenuImages" type="bool" value="true"/>
     <property name="ButtonImages" type="bool" value="true"/>
@@ -687,19 +1088,21 @@ step_theme_xfce() {
 XSEOF
 
     # ---- Window manager (xfwm4.xml) ----
-    cat > ~/.config/xfce4/xfconf/xfce-perchannel-xml/xfwm4.xml << 'XWEOF'
+    local use_comp="false"
+    [ "$GPU_DRIVER" = "freedreno" ] && use_comp="true"
+
+    cat > ~/.config/xfce4/xfconf/xfce-perchannel-xml/xfwm4.xml << XWEOF
 <?xml version="1.0" encoding="UTF-8"?>
 <channel name="xfwm4" version="1.0">
   <property name="general" type="empty">
     <property name="theme" type="string" value="Default-xhdpi"/>
-    <property name="title_font" type="string" value="Sans Bold 10"/>
-    <property name="use_compositing" type="bool" value="true"/>
-    <property name="frame_opacity" type="int" value="95"/>
-    <property name="inactive_opacity" type="int" value="90"/>
-    <property name="popup_opacity" type="int" value="95"/>
-    <property name="show_frame_shadow" type="bool" value="true"/>
-    <property name="show_popup_shadow" type="bool" value="true"/>
-    <property name="shadow_opacity" type="int" value="50"/>
+    <property name="title_font" type="string" value="Sans Bold 11"/>
+    <property name="use_compositing" type="bool" value="${use_comp}"/>
+    <property name="frame_opacity" type="int" value="100"/>
+    <property name="inactive_opacity" type="int" value="95"/>
+    <property name="popup_opacity" type="int" value="100"/>
+    <property name="show_frame_shadow" type="bool" value="false"/>
+    <property name="show_popup_shadow" type="bool" value="false"/>
     <property name="button_layout" type="string" value="O|SHMC"/>
     <property name="snap_to_windows" type="bool" value="true"/>
     <property name="snap_to_border" type="bool" value="true"/>
@@ -709,8 +1112,7 @@ XSEOF
 </channel>
 XWEOF
 
-    # ---- Terminal dark theme (Dracula) ----
-    mkdir -p ~/.config/xfce4
+    # ---- Terminal dark theme (Dracula + DejaVu Sans Mono) ----
     cat > ~/.config/xfce4/xfconf/xfce-perchannel-xml/xfce4-terminal.xml << 'TERMEOF'
 <?xml version="1.0" encoding="UTF-8"?>
 <channel name="xfce4-terminal" version="1.0">
@@ -719,7 +1121,8 @@ XWEOF
   <property name="color-cursor" type="string" value="#f8f8f2"/>
   <property name="color-selection" type="string" value="#44475a"/>
   <property name="color-palette" type="string" value="#21222c;#ff5555;#50fa7b;#f1fa8c;#bd93f9;#ff79c6;#8be9fd;#f8f8f2;#6272a4;#ff6e6e;#69ff94;#ffffa5;#d6acff;#ff92df;#a4ffff;#ffffff"/>
-  <property name="font-name" type="string" value="Monospace 11"/>
+  <property name="font-use-system" type="bool" value="false"/>
+  <property name="font-name" type="string" value="DejaVu Sans Mono 12"/>
   <property name="misc-use-padding" type="bool" value="true"/>
   <property name="misc-cursor-blinks" type="bool" value="true"/>
   <property name="misc-cursor-shape" type="uint" value="1"/>
@@ -755,7 +1158,7 @@ TERMEOF
 </channel>
 KBEOF
 
-    # ---- Desktop settings (icon layout, hide useless icons) ----
+    # ---- Desktop settings ----
     cat > ~/.config/xfce4/xfconf/xfce-perchannel-xml/xfce4-desktop.xml << 'DESKEOF'
 <?xml version="1.0" encoding="UTF-8"?>
 <channel name="xfce4-desktop" version="1.0">
@@ -766,115 +1169,86 @@ KBEOF
       <property name="show-trash" type="bool" value="true"/>
       <property name="show-removable" type="bool" value="true"/>
     </property>
-    <property name="icon-size" type="uint" value="48"/>
+    <property name="icon-size" type="uint" value="56"/>
     <property name="tooltip-size" type="double" value="64"/>
   </property>
 </channel>
 DESKEOF
 
     # ---- First-run script (panel + wallpaper via xfconf-query) ----
-    # Runs once when XFCE starts for the first time
     cat > ~/.config/xfce-first-run.sh << 'FREOF'
 #!/data/data/com.termux/files/usr/bin/bash
-# XFCE First Run: configure panel + wallpaper
 WALLPAPER="$HOME/.config/linux-wallpaper.jpg"
 
-sleep 4  # Wait for xfconfd + panel to be ready
+sleep 4
 
-# ---- Dark Adwaita theme ----
-xfconf-query -c xsettings -p /Net/ThemeName -s "Adwaita-dark"
-xfconf-query -c xfwm4 -p /general/theme -s "Default-xhdpi"
+xfconf-query -c xsettings -p /Net/ThemeName -s "Adwaita-dark" 2>/dev/null || true
+xfconf-query -c xfwm4 -p /general/theme -s "Default-xhdpi" 2>/dev/null || true
 
-# ---- Panel: Move panel-1 to bottom, resize ----
-# Position: p=8 = bottom-center
 xfconf-query -c xfce4-panel -p /panels/panel-1/position -s "p=8;x=0;y=0" 2>/dev/null || true
-xfconf-query -c xfce4-panel -p /panels/panel-1/size -t int -s 44 2>/dev/null || true
+xfconf-query -c xfce4-panel -p /panels/panel-1/size -t int -s 48 2>/dev/null || true
 xfconf-query -c xfce4-panel -p /panels/panel-1/position-locked -s true 2>/dev/null || true
 xfconf-query -c xfce4-panel -p /panels/panel-1/background-style -t int -s 1 2>/dev/null || true
 xfconf-query -c xfce4-panel -p /panels/panel-1/background-rgba \
-    -t double -s 0.12 -t double -s 0.12 -t double -s 0.18 -t double -s 0.90 2>/dev/null || true
+    -t double -s 0.12 -t double -s 0.12 -t double -s 0.18 -t double -s 0.92 2>/dev/null || true
 
-# ---- Panel-2: reduce top panel size if it exists ----
-xfconf-query -c xfce4-panel -p /panels/panel-2/size -t int -s 28 2>/dev/null || true
+xfconf-query -c xfce4-panel -p /panels/panel-2/size -t int -s 32 2>/dev/null || true
 xfconf-query -c xfce4-panel -p /panels/panel-2/background-style -t int -s 1 2>/dev/null || true
 xfconf-query -c xfce4-panel -p /panels/panel-2/background-rgba \
     -t double -s 0.10 -t double -s 0.10 -t double -s 0.14 -t double -s 0.95 2>/dev/null || true
 
-# ---- Wallpaper ----
 if [ -f "$WALLPAPER" ]; then
-    for prop in $(xfconf-query -c xfce4-desktop -lv 2>/dev/null | \
-                  grep "last-image" | awk '{print $1}'); do
-        xfconf-query -c xfce4-desktop -p "$prop" -s "$WALLPAPER" 2>/dev/null
+    for prop in $(xfconf-query -c xfce4-desktop -lv 2>/dev/null | grep "last-image" | awk '{print $1}'); do
+        xfconf-query -c xfce4-desktop -p "$prop" -s "$WALLPAPER" 2>/dev/null || true
     done
-    # Set image style: 5 = zoomed/scaled
-    for prop in $(xfconf-query -c xfce4-desktop -lv 2>/dev/null | \
-                  grep "image-style" | awk '{print $1}'); do
-        xfconf-query -c xfce4-desktop -p "$prop" -t int -s 5 2>/dev/null
+    for prop in $(xfconf-query -c xfce4-desktop -lv 2>/dev/null | grep "image-style" | awk '{print $1}'); do
+        xfconf-query -c xfce4-desktop -p "$prop" -t int -s 5 2>/dev/null || true
     done
     xfdesktop --reload 2>/dev/null &
 fi
 
-# ---- Compositing tuning ----
-xfconf-query -c xfwm4 -p /general/use_compositing -s true 2>/dev/null || true
-xfconf-query -c xfwm4 -p /general/frame_opacity -t int -s 95 2>/dev/null || true
-
-# ---- Remove this autostart so it never runs again ----
 rm -f "$HOME/.config/autostart/xfce-first-run.desktop"
 FREOF
     chmod +x ~/.config/xfce-first-run.sh
 
-    # Register as XFCE autostart (one-shot)
-    cat > ~/.config/autostart/xfce-first-run.desktop << 'AREOF'
+    # Register one-shot autostart using real Termux $HOME (not /root)
+    cat > ~/.config/autostart/xfce-first-run.desktop << AREOF
 [Desktop Entry]
 Type=Application
 Name=XFCE First Run Setup
-Exec=bash /root/.config/xfce-first-run.sh
+Exec=bash ${HOME}/.config/xfce-first-run.sh
 Hidden=false
 NoDisplay=true
 X-GNOME-Autostart-enabled=true
 AREOF
 
-    # ---- Wallpaper: URL → gradient fallback → skip ----
+    # ---- Wallpaper: curl -4 download -> ImageMagick 7 gradient fallback -> skip ----
     WALLPAPER_FILE="$HOME/.config/linux-wallpaper.jpg"
     WALLPAPER_OK=false
 
-    if [ -n "$WALLPAPER_URL" ]; then
-        echo -e "  [*] Downloading wallpaper..."
-        # -L = follow redirects, --timeout = don't hang forever, -q = silent
-        (wget -L -q --timeout=30 --tries=2 \
-            -O "$WALLPAPER_FILE" "$WALLPAPER_URL" > /dev/null 2>&1) &
-        spinner $! "Downloading wallpaper (timeout: 30s)..."
-
-        # Validate: must exist AND be >10KB (not an error HTML page)
-        if [ -f "$WALLPAPER_FILE" ] && \
-           [ "$(wc -c < "$WALLPAPER_FILE" 2>/dev/null)" -gt 10240 ]; then
-            echo -e "  [+] Wallpaper downloaded OK"
+    if [ -n "$WALLPAPER_URL" ] && command -v curl >/dev/null 2>&1; then
+        run_logged "Downloading wallpaper (timeout: 20s)..." \
+            curl -4 -fsSL --max-time 20 -o "$WALLPAPER_FILE" "$WALLPAPER_URL" || true
+        if [ -f "$WALLPAPER_FILE" ] && [ "$(wc -c < "$WALLPAPER_FILE" 2>/dev/null || echo 0)" -gt 10240 ]; then
             WALLPAPER_OK=true
         else
             rm -f "$WALLPAPER_FILE"
-            echo -e "  [!] Wallpaper URL failed or returned invalid data — trying gradient..."
         fi
     fi
 
     if [ "$WALLPAPER_OK" = false ]; then
-        # Fallback: generate dark gradient with ImageMagick
-        if command -v convert > /dev/null 2>&1; then
-            (convert -size 1920x1080 \
-                gradient:"#0f0c29"-"#302b63" \
-                "$WALLPAPER_FILE" > /dev/null 2>&1) &
-            spinner $! "Generating gradient wallpaper..."
-            [ -f "$WALLPAPER_FILE" ] && WALLPAPER_OK=true && \
-                echo -e "  [+] Gradient wallpaper generated"
+        if command -v magick >/dev/null 2>&1; then
+            run_logged "Generating dark gradient wallpaper (${WALLPAPER_SIZE})..." \
+                magick -size "$WALLPAPER_SIZE" "gradient:#0f0c29-#302b63" "$WALLPAPER_FILE" || true
+            [ -f "$WALLPAPER_FILE" ] && WALLPAPER_OK=true
+        elif command -v convert >/dev/null 2>&1; then
+            run_logged "Generating dark gradient wallpaper (${WALLPAPER_SIZE})..." \
+                convert -size "$WALLPAPER_SIZE" "gradient:#0f0c29-#302b63" "$WALLPAPER_FILE" || true
+            [ -f "$WALLPAPER_FILE" ] && WALLPAPER_OK=true
         fi
     fi
 
-    if [ "$WALLPAPER_OK" = false ]; then
-        echo -e "  [!] Wallpaper skipped (URL failed + ImageMagick unavailable)"
-        echo -e "      Desktop will use XFCE default background."
-    fi
-
-    echo -e "  [+] XFCE dark theme configured (Adwaita-dark + Dracula terminal)"
-    echo -e "  [+] First-run script will configure panels on first launch"
+    echo -e "  ${GREEN}[+]${NC} XFCE dark theme configured (DPI=${XFCE_DPI}, Adwaita-dark + Dracula terminal)"
 }
 
 # ============== STEP 12: SHORTCUTS ==============
@@ -882,7 +1256,7 @@ step_shortcuts() {
     update_progress
     echo -e "${PURPLE}[Step ${CURRENT_STEP}/${TOTAL_STEPS}] Creating Desktop Shortcuts...${NC}"
     echo ""
-    mkdir -p ~/Desktop
+    mkdir -p ~/Desktop ~/bin
 
     cat > ~/Desktop/Firefox.desktop << 'EOF'
 [Desktop Entry]
@@ -915,106 +1289,112 @@ EOF
 
     cat > ~/Desktop/Proot.desktop << EOF
 [Desktop Entry]
-Name=Linux Container
-Comment=Open Proot Shell with GPU support
-Exec=${term_cmd} -e "bash /root/start-proot.sh"
+Name=Linux Container (Ubuntu)
+Comment=Open Ubuntu PRoot shell (use 'gpu-run <app>' for Mali 3D)
+Exec=${term_cmd} -e "bash ${HOME}/start-proot.sh"
 Icon=system-run
 Type=Application
 Terminal=false
 EOF
 
-    chmod +x ~/Desktop/*.desktop 2>/dev/null
-    echo -e "  [+] Shortcuts: Firefox, Files, Terminal, Proot"
+    cat > ~/bin/test-mali-gpu.sh << 'TESTEOF'
+#!/data/data/com.termux/files/usr/bin/bash
+echo "=== 1. Default Desktop Renderer ==="
+glxinfo -B 2>/dev/null | grep -E "OpenGL vendor|OpenGL renderer|OpenGL version" || echo "(glxinfo not available)"
+echo ""
+echo "=== 2. Hardware Accel (gpu-run / VirGL + ANGLE) ==="
+gpu-run glxinfo -B 2>/dev/null | grep -E "OpenGL vendor|OpenGL renderer|OpenGL version" || echo "(VirGL/ANGLE not active)"
+echo ""
+read -p "Press Enter to launch glxgears with gpu-run (close window to exit)..."
+gpu-run glxgears
+TESTEOF
+    chmod +x ~/bin/test-mali-gpu.sh
+
+    cat > ~/Desktop/GPU-Test.desktop << EOF
+[Desktop Entry]
+Name=GPU Test
+Comment=Verify VirGL/ANGLE acceleration with glxinfo & glxgears
+Exec=${term_cmd} -e "bash ${HOME}/bin/test-mali-gpu.sh"
+Icon=video-display
+Type=Application
+Terminal=false
+EOF
+
+    chmod +x ~/Desktop/*.desktop 2>/dev/null || true
+    echo -e "  ${GREEN}[+]${NC} Shortcuts: Firefox, Files, Terminal, Ubuntu Container, GPU Test"
 }
 
-# ============== VNC (OPTIONAL — asked at end) ==============
+# ============== VNC (OPTIONAL) ==============
 step_vnc_optional() {
+    if [ "${DROIDDESK_SKIP_VNC:-0}" = "1" ]; then
+        echo -e "  [*] Skipping VNC (DROIDDESK_SKIP_VNC=1)."
+        return 0
+    fi
+
     echo ""
     echo -e "${YELLOW}============================================================${NC}"
     echo -e "${WHITE}  OPTIONAL: VNC Remote Desktop${NC}"
     echo -e "${YELLOW}============================================================${NC}"
-    echo ""
-    echo -e "  VNC lets you connect from another device (phone, PC, tablet)"
-    echo -e "  using any VNC Viewer app over WiFi or USB."
     echo ""
     read -p "  Install VNC support? (y/N): " VNC_ANSWER
     VNC_ANSWER=${VNC_ANSWER:-N}
 
     if [[ "$VNC_ANSWER" =~ ^[Yy]$ ]]; then
         VNC_ENABLED=true
-
         read -p "  VNC password [default: 123456]: " VNC_PASS_IN
         VNC_PASS="${VNC_PASS_IN:-123456}"
-        read -p "  Resolution [default: 1280x720]: " VNC_GEO_IN
-        VNC_GEOMETRY="${VNC_GEO_IN:-1280x720}"
+        read -p "  Resolution [default: 1920x1200]: " VNC_GEO_IN
+        VNC_GEOMETRY="${VNC_GEO_IN:-1920x1200}"
         VNC_DISPLAY=":1"
 
-        echo ""
-        echo -e "  [*] Installing TigerVNC..."
         install_pkg "tigervnc" "TigerVNC Server"
 
         mkdir -p ~/.vnc
-        echo "$VNC_PASS" | vncpasswd -f > ~/.vnc/passwd
+        printf '%s\n' "$VNC_PASS" | vncpasswd -f > ~/.vnc/passwd
         chmod 600 ~/.vnc/passwd
 
         case $DE_CHOICE in
-            1) VNC_EXEC="exec startxfce4";;
-            2) VNC_EXEC="exec startlxqt";;
-            3) VNC_EXEC="exec mate-session";;
-            4) VNC_EXEC="exec startplasma-x11";;
+            1) VNC_EXEC="exec dbus-launch --exit-with-session xfce4-session";;
+            2) VNC_EXEC="exec dbus-launch --exit-with-session startlxqt";;
+            3) VNC_EXEC="exec dbus-launch --exit-with-session mate-session";;
+            4) VNC_EXEC="exec dbus-launch --exit-with-session startplasma-x11";;
         esac
 
         cat > ~/.vnc/xstartup << VNCSTARTUP
 #!/data/data/com.termux/files/usr/bin/bash
-export MESA_NO_ERROR=1
-export MESA_GL_VERSION_OVERRIDE=4.6
-export MESA_GLES_VERSION_OVERRIDE=3.2
-export GALLIUM_DRIVER=zink
-export MESA_LOADER_DRIVER_OVERRIDE=zink
-export TU_DEBUG=noconform
-export ZINK_DESCRIPTORS=lazy
-export XDG_DATA_DIRS=/data/data/com.termux/files/usr/share:\${XDG_DATA_DIRS}
-export XDG_CONFIG_DIRS=/data/data/com.termux/files/usr/etc/xdg:\${XDG_CONFIG_DIRS}
-$VNC_EXEC
+source ~/.config/linux-gpu.sh 2>/dev/null || true
+${VNC_EXEC}
 VNCSTARTUP
         chmod +x ~/.vnc/xstartup
 
         cat > ~/start-vnc.sh << VNCEOF
 #!/data/data/com.termux/files/usr/bin/bash
-echo ""
-echo "=============================================="
-echo "  [*] Starting ${DE_NAME} via TigerVNC..."
-echo "=============================================="
-echo ""
-
-pkill -9 -f "termux.x11" 2>/dev/null
-vncserver -kill ${VNC_DISPLAY} 2>/dev/null
-rm -f /tmp/.X1-lock /tmp/.X11-unix/X1 2>/dev/null
+TERMUX_TMP="\${TMPDIR:-${TERMUX_PREFIX}/tmp}"
+pkill -9 -f "termux.x11" 2>/dev/null || true
+vncserver -kill ${VNC_DISPLAY} 2>/dev/null || true
+rm -f "\$TERMUX_TMP/.X1-lock" "\$TERMUX_TMP/.X11-unix/X1" 2>/dev/null || true
 
 unset PULSE_SERVER
-pulseaudio --kill 2>/dev/null
-sleep 0.5
-pulseaudio --start --exit-idle-time=-1
-sleep 1
-pactl load-module module-native-protocol-tcp auth-ip-acl=127.0.0.1 auth-anonymous=1 2>/dev/null
+pkill -9 -x pulseaudio 2>/dev/null || true
+sleep 0.3
+pulseaudio --start --exit-idle-time=-1 --load="module-aaudio-sink" >/dev/null 2>&1 || \
+    pulseaudio --start --exit-idle-time=-1 >/dev/null 2>&1 || true
+pactl load-module module-native-protocol-tcp auth-ip-acl=127.0.0.1 auth-anonymous=1 >/dev/null 2>&1 || true
 export PULSE_SERVER=127.0.0.1
 
 vncserver -localhost no -geometry ${VNC_GEOMETRY} -depth 24 ${VNC_DISPLAY}
-
-DEVICE_IP=\$(ip -4 addr show wlan0 2>/dev/null | grep -oP '(?<=inet\s)\d+(\.\d+){3}' | head -1)
+DEVICE_IP=\$(ip -4 addr show wlan0 2>/dev/null | grep -oE 'inet [0-9.]+' | awk '{print \$2}' | head -1)
 echo ""
 echo "=============================================="
-echo "  VNC Ready! Connect with any VNC Viewer:"
+echo "  VNC Ready:"
 echo "    Local   : 127.0.0.1:5901"
 [ -n "\$DEVICE_IP" ] && echo "    Network : \${DEVICE_IP}:5901"
-echo "    Password: ${VNC_PASS}"
 echo "=============================================="
 VNCEOF
         chmod +x ~/start-vnc.sh
-        echo -e "  [+] Created ~/start-vnc.sh"
+        echo -e "  ${GREEN}[+]${NC} Created ~/start-vnc.sh"
     else
-        echo -e "  [*] Skipping VNC. You can add it later with:"
-        echo -e "      pkg install tigervnc"
+        echo -e "  [*] Skipping VNC."
     fi
 }
 
@@ -1029,45 +1409,34 @@ show_completion() {
 COMPLETE
     echo -e "${NC}"
 
-    echo -e "${WHITE}[*] ${DE_NAME} desktop is ready.${NC}"
-    echo ""
-    echo -e "${CYAN}[*] Installed:${NC}"
-    echo "    - Firefox, Git, Python 3"
-    echo "    - GPU Acceleration (Turnip/Zink)"
-    echo "    - Proot Linux Container + App Bridge"
-    echo "    - Modern Dark XFCE Theme (Adwaita + Dracula terminal)"
+    echo -e "${WHITE}[*] ${DE_NAME} desktop is ready for ${DEVICE_BRAND} ${DEVICE_MODEL}.${NC}"
+    echo -e "    GPU Profile : ${CYAN}${GPU_DRIVER}${NC}"
+    echo -e "    Setup Log   : ${GRAY}${LOG_FILE}${NC}"
     echo ""
     echo -e "${YELLOW}============================================================${NC}"
     echo -e "${WHITE}  HOW TO START:${NC}"
     echo -e "${YELLOW}============================================================${NC}"
     echo ""
-    echo -e "  ${GREEN}Native X11 (recommended):${NC}"
-    echo -e "    ${WHITE}bash ~/start-x11.sh${NC}"
-    echo -e "    Then open the ${WHITE}Termux-X11${NC} app"
+    echo -e "  ${GREEN}1. Start Desktop via Termux-X11:${NC}"
+    echo -e "     ${WHITE}bash ~/start-x11.sh${NC}"
+    echo ""
+    echo -e "  ${GREEN}2. Test Mali 3D acceleration (inside desktop terminal):${NC}"
+    echo -e "     ${WHITE}gpu-run glxinfo -B${NC}"
+    echo -e "     ${WHITE}gpu-run glxgears${NC}"
+    echo ""
+    echo -e "  ${GREEN}3. Open Ubuntu PRoot container:${NC}"
+    echo -e "     ${WHITE}bash ~/start-proot.sh${NC}"
+    echo ""
+    echo -e "  ${GREEN}4. Sync newly installed Ubuntu apps to XFCE menu:${NC}"
+    echo -e "     ${WHITE}bash ~/proot-menu-sync.sh${NC}"
+    echo ""
+    echo -e "  ${GREEN}5. Stop all sessions:${NC}"
+    echo -e "     ${WHITE}bash ~/stop-linux.sh${NC}"
     echo ""
     if [ "$VNC_ENABLED" = "true" ]; then
-        echo -e "  ${GREEN}VNC (connect via any VNC Viewer):${NC}"
-        echo -e "    ${WHITE}bash ~/start-vnc.sh${NC}  → 127.0.0.1:5901"
+        echo -e "  ${GREEN}VNC:${NC} ${WHITE}bash ~/start-vnc.sh${NC}  (127.0.0.1:5901)"
         echo ""
     fi
-    echo -e "  ${GREEN}Proot Linux shell:${NC}"
-    echo -e "    ${WHITE}bash ~/start-proot.sh${NC}"
-    echo ""
-    echo -e "  ${GREEN}Install proot app → sync to XFCE menu:${NC}"
-    echo -e "    ${WHITE}bash ~/proot-menu-sync.sh${NC}"
-    echo ""
-    echo -e "  ${GREEN}Stop everything:${NC}"
-    echo -e "    ${WHITE}bash ~/stop-linux.sh${NC}"
-    echo ""
-    echo -e "${YELLOW}============================================================${NC}"
-    echo ""
-    echo -e "${CYAN}  👤 Your username : ${WHITE}${SETUP_USERNAME}${NC}"
-    echo ""
-    echo -e "${YELLOW}  ★━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━★${NC}"
-    echo -e "${WHITE}     If you found this helpful, please subscribe to:${NC}"
-    echo -e "${RED}           ▶  orailnoor  on YouTube  ◀${NC}"
-    echo -e "${YELLOW}  ★━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━★${NC}"
-    echo ""
 }
 
 # ============== MAIN ==============
@@ -1088,16 +1457,15 @@ main() {
     step_theme_xfce
     step_shortcuts
 
-    # Optional VNC — asked after all main steps
     step_vnc_optional
 
-    # Apply username to native Termux shell prompt
     BASHRC="$HOME/.bashrc"
-    grep -q "SETUP_USERNAME_PROMPT" "$BASHRC" 2>/dev/null || \
-        echo "# SETUP_USERNAME_PROMPT\nexport PS1='\[\033[01;32m\]${SETUP_USERNAME}@android\[\033[00m\]:\[\033[01;34m\]\w\[\033[00m\]\$ '" >> "$BASHRC"
-    source "$BASHRC" 2>/dev/null || true
+    if ! grep -q "SETUP_USERNAME_PROMPT" "$BASHRC" 2>/dev/null; then
+        printf "\n# SETUP_USERNAME_PROMPT\nexport PS1='\\[\\033[01;32m\\]%s@android\\[\\033[00m\\]:\\[\\033[01;34m\\]\\w\\[\\033[00m\\]\\$ '\n" \
+            "$SETUP_USERNAME" >> "$BASHRC"
+    fi
 
     show_completion
 }
 
-main
+main "$@"

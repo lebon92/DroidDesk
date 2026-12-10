@@ -1,0 +1,2 @@
+# Enforce Unix LF line endings for shell scripts so Termux/Linux never sees CRLF
+*.sh text eol=lf

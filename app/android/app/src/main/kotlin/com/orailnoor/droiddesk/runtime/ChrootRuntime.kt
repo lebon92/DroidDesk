@@ -128,9 +128,10 @@ class ChrootRuntime(private val context: Context) {
                 export XDG_CONFIG_DIRS=/etc/xdg
 
                 # Conservative Mesa fallback that works across GPU vendors
+                # Note: Mesa exposes llvmpipe via swrast_dri.so, not llvmpipe_dri.so.
                 export LIBGL_ALWAYS_SOFTWARE=true
                 export GALLIUM_DRIVER=llvmpipe
-                export MESA_LOADER_DRIVER_OVERRIDE=llvmpipe
+                export MESA_LOADER_DRIVER_OVERRIDE=swrast
 
                 # Disable accessibility bus spam
                 export NO_AT_BRIDGE=1

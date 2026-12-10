@@ -307,11 +307,12 @@ class RootfsManager(private val context: Context) {
             """.trimIndent())
         }
 
-        // Disable apt sandbox (CRITICAL for Android)
+        // Disable apt sandbox (CRITICAL for Android) and force IPv4 to avoid stalled IPv6 mirrors
         // If apt drops to the _apt user, it loses the Android 'inet' group and hangs indefinitely without network access.
         val aptConfDir = File(rootfsDir, "etc/apt/apt.conf.d")
         aptConfDir.mkdirs()
         File(aptConfDir, "99-disable-sandbox").writeText("APT::Sandbox::User \"root\";\n")
+        File(aptConfDir, "99-force-ipv4").writeText("Acquire::ForceIPv4 \"true\";\n")
 
         // Hostname
         File(rootfsDir, "etc/hostname").writeText("droiddesk\n")
@@ -335,13 +336,19 @@ class RootfsManager(private val context: Context) {
                 export DISPLAY=:0
                 export PULSE_SERVER=127.0.0.1
                 export MESA_NO_ERROR=1
-                export MESA_GL_VERSION_OVERRIDE=4.6
-                export MESA_GLES_VERSION_OVERRIDE=3.2
-                export GALLIUM_DRIVER=zink
-                export MESA_LOADER_DRIVER_OVERRIDE=zink
-                export TU_DEBUG=noconform
-                export ZINK_DESCRIPTORS=lazy
-                export MESA_VK_WSI_PRESENT_MODE=immediate
+                if [ -e /dev/kgsl-3d0 ]; then
+                    export MESA_GL_VERSION_OVERRIDE=4.6
+                    export MESA_GLES_VERSION_OVERRIDE=3.2
+                    export GALLIUM_DRIVER=zink
+                    export MESA_LOADER_DRIVER_OVERRIDE=zink
+                    export TU_DEBUG=noconform
+                    export ZINK_DESCRIPTORS=lazy
+                    export MESA_VK_WSI_PRESENT_MODE=immediate
+                else
+                    export LIBGL_ALWAYS_SOFTWARE=true
+                    export MESA_LOADER_DRIVER_OVERRIDE=swrast
+                    export GALLIUM_DRIVER=llvmpipe
+                fi
                 
                 # XDG directories
                 export XDG_RUNTIME_DIR=/tmp/runtime-root
