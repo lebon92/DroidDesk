@@ -1481,7 +1481,68 @@ Terminal=false
 EOF
 
     chmod +x ~/Desktop/*.desktop 2>/dev/null || true
+
+    # ---- Android Home-Screen Shortcuts (for Termux:Widget from F-Droid) ----
+    mkdir -p ~/.shortcuts ~/.shortcuts/icons
+    chmod 700 ~/.shortcuts
+
+    cat > "$HOME/.shortcuts/Ubuntu Desktop" << 'WDESKEOF'
+#!/data/data/com.termux/files/usr/bin/bash
+# Smart 1-tap launcher: resumes running desktop or boots a fresh session
+if pgrep -x "xfce4-session" >/dev/null 2>&1 && pgrep -f "termux\.x11" >/dev/null 2>&1; then
+    am start --user 0 -n com.termux.x11/.MainActivity >/dev/null 2>&1 || true
+    exit 0
+fi
+exec bash "$HOME/start-x11.sh"
+WDESKEOF
+
+    cat > "$HOME/.shortcuts/Ubuntu Shell" << 'WSHELLEOF'
+#!/data/data/com.termux/files/usr/bin/bash
+exec bash "$HOME/start-proot.sh"
+WSHELLEOF
+
+    cat > "$HOME/.shortcuts/Stop Linux Desktop" << 'WSTOPEOF'
+#!/data/data/com.termux/files/usr/bin/bash
+bash "$HOME/stop-linux.sh"
+sleep 1
+WSTOPEOF
+
+    chmod 700 "$HOME/.shortcuts/Ubuntu Desktop" \
+              "$HOME/.shortcuts/Ubuntu Shell" \
+              "$HOME/.shortcuts/Stop Linux Desktop"
+
+    # Generate crisp 192x192 icons for Termux:Widget home-screen shortcuts if ImageMagick is available
+    local im_cmd=""
+    command -v magick >/dev/null 2>&1 && im_cmd="magick"
+    [ -z "$im_cmd" ] && command -v convert >/dev/null 2>&1 && im_cmd="convert"
+    if [ -n "$im_cmd" ]; then
+        "$im_cmd" -size 192x192 xc:none \
+            -fill "#E95420" -draw "circle 96,96 96,10" \
+            -fill none -stroke "#FFFFFF" -strokewidth 12 -draw "circle 96,96 96,46" \
+            -fill "#E95420" -stroke none \
+            -draw "circle 46,96 46,80" -draw "circle 121,53 121,37" -draw "circle 121,139 121,123" \
+            -fill "#FFFFFF" \
+            -draw "circle 46,96 46,84" -draw "circle 121,53 121,41" -draw "circle 121,139 121,127" \
+            "$HOME/.shortcuts/icons/Ubuntu Desktop.png" 2>/dev/null || true
+
+        "$im_cmd" -size 192x192 xc:none \
+            -fill "#2C001E" -draw "roundrectangle 10,10 182,182 36,36" \
+            -fill none -stroke "#E95420" -strokewidth 6 -draw "roundrectangle 14,14 178,178 34,34" \
+            -fill none -stroke "#50FA7B" -strokewidth 12 -strokelinecap round -strokelinejoin round \
+            -draw "polyline 52,66 86,96 52,126" \
+            -draw "line 98,126 140,126" \
+            "$HOME/.shortcuts/icons/Ubuntu Shell.png" 2>/dev/null || true
+
+        "$im_cmd" -size 192x192 xc:none \
+            -fill "#D93025" -draw "circle 96,96 96,10" \
+            -fill none -stroke "#FFFFFF" -strokewidth 14 -strokelinecap round \
+            -draw "arc 54,54 138,138 -55,235" \
+            -draw "line 96,44 96,92" \
+            "$HOME/.shortcuts/icons/Stop Linux Desktop.png" 2>/dev/null || true
+    fi
+
     echo -e "  ${GREEN}[+]${NC} Shortcuts: Firefox, Files, Terminal, Ubuntu Container, GPU Test, Shut Down Desktop"
+    echo -e "  ${GREEN}[+]${NC} Android home-screen shortcuts created in ~/.shortcuts/ (for Termux:Widget)"
 }
 
 # ============== VNC (OPTIONAL) ==============

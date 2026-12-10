@@ -125,7 +125,17 @@ After installation completes:
 bash ~/start-x11.sh
 ```
 
-Then open the Termux-X11 app on your phone. Your desktop is ready.
+Then open the Termux-X11 app on your device (it launches automatically when available). Your desktop is ready.
+
+#### Optional: 1-Tap Android Home-Screen Icon (Termux:Widget)
+
+The setup script automatically creates home-screen launcher scripts and icons inside `~/.shortcuts/` (`Ubuntu Desktop`, `Ubuntu Shell`, and `Stop Linux Desktop`).
+
+1. Install **Termux:Widget** from **F-Droid** (must match F-Droid Termux's signature).
+2. Allow **Appear on top** (`Display over other apps`) for Termux and Termux:Widget in Android settings.
+3. Long-press your Galaxy Tab / Android home screen → **Widgets → Termux:Widget → Termux Shortcut** → pick **Ubuntu Desktop**.
+
+Tapping **Ubuntu Desktop** boots the full XFCE4 + Mali VirGL + Termux:X11 desktop when stopped, or jumps straight back into your live session if it's already running.
 
 ### Step 5: Install Apps Inside Proot
 
