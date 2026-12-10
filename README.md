@@ -200,7 +200,7 @@ Add this line:
 | `bash ~/start-vnc.sh` | Start desktop via VNC (if installed) |
 | `bash ~/start-proot.sh` | Open Ubuntu PRoot Linux shell (`--shared-tmp`, audio & `gpu-run` ready) |
 | `bash ~/proot-menu-sync.sh` | Sync PRoot apps to desktop menu (`proot-distro 5.4+` & legacy compatible) |
-| `bash ~/stop-linux.sh` | Stop all sessions (X11, VirGL, PulseAudio, D-Bus, XFCE) |
+| `bash ~/stop-linux.sh` | Stop all sessions cleanly (or double-click **Shut Down Desktop** on the desktop) |
 
 ## Notes
 

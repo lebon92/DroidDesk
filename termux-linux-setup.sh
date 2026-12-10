@@ -926,13 +926,13 @@ GPUEOF
     echo -e "  ${GREEN}[+]${NC} Created gpu-run command (Mali VirGL/ANGLE wrapper)"
 
     case $DE_CHOICE in
-        1) EXEC_CMD="exec dbus-launch --exit-with-session xfce4-session"
+        1) EXEC_CMD="dbus-launch --exit-with-session xfce4-session"
            KILL_CMD="pkill -9 xfce4-session 2>/dev/null; pkill -9 xfwm4 2>/dev/null; pkill -9 xfdesktop 2>/dev/null";;
-        2) EXEC_CMD="exec dbus-launch --exit-with-session startlxqt"
+        2) EXEC_CMD="dbus-launch --exit-with-session startlxqt"
            KILL_CMD="pkill -9 lxqt-session 2>/dev/null";;
-        3) EXEC_CMD="exec dbus-launch --exit-with-session mate-session"
+        3) EXEC_CMD="dbus-launch --exit-with-session mate-session"
            KILL_CMD="pkill -9 mate-session 2>/dev/null";;
-        4) EXEC_CMD="exec dbus-launch --exit-with-session startplasma-x11"
+        4) EXEC_CMD="dbus-launch --exit-with-session startplasma-x11"
            KILL_CMD="pkill -9 startplasma-x11 2>/dev/null; pkill -9 kwin_x11 2>/dev/null";;
     esac
 
@@ -1062,8 +1062,27 @@ am start --user 0 -n com.termux.x11/.MainActivity >/dev/null 2>&1 || true
 echo "----------------------------------------------"
 echo "  [*] Open the Termux-X11 app to see desktop"
 echo "  [*] For Mali 3D accel: gpu-run <app>"
+echo "  [*] Use 'Shut Down Desktop' icon or ~/stop-linux.sh to exit cleanly"
 echo "----------------------------------------------"
 echo ""
+
+cleanup_x11_session() {
+    trap - EXIT INT TERM
+    echo ""
+    echo "[*] Cleaning up Linux desktop services..."
+    pkill -TERM -f "proot " 2>/dev/null || true
+    pkill -9 -f "termux.x11" 2>/dev/null || true
+    pkill -9 -f "virgl_test_server" 2>/dev/null || true
+    pkill -9 -x "pulseaudio" 2>/dev/null || true
+    ${KILL_CMD} || true
+    pkill -9 -f "dbus-daemon" 2>/dev/null || true
+    rm -f "\$TERMUX_TMP/.X0-lock" "\$TERMUX_TMP/.X11-unix/X0" "\$TERMUX_TMP/.virgl_test" "\$TERMUX_TMP"/.xfsm-ICE-* 2>/dev/null || true
+    command -v termux-wake-unlock >/dev/null 2>&1 && termux-wake-unlock >/dev/null 2>&1 || true
+    am start --user 0 -n com.termux/.app.TermuxActivity >/dev/null 2>&1 || true
+    echo "[+] Desktop session closed cleanly."
+}
+trap cleanup_x11_session EXIT INT TERM
+
 ${EXEC_CMD}
 LAUNCHEREOF
     chmod +x ~/start-x11.sh
@@ -1073,7 +1092,28 @@ LAUNCHEREOF
     cat > ~/stop-linux.sh << STOPEOF
 #!/data/data/com.termux/files/usr/bin/bash
 TERMUX_TMP="\${TMPDIR:-${TERMUX_PREFIX}/tmp}"
-echo "Stopping all Linux desktop sessions..."
+echo "Stopping all Linux desktop sessions cleanly..."
+
+# 1. Ask XFCE4 session to log out gracefully so open apps can flush/save state
+if pgrep -x "xfce4-session" >/dev/null 2>&1 && command -v xfce4-session-logout >/dev/null 2>&1; then
+    SESS_PID=\$(pgrep -x xfce4-session | head -1)
+    if [ -n "\$SESS_PID" ] && [ -r "/proc/\$SESS_PID/environ" ]; then
+        DBUS_ADDR=\$(tr '\0' '\n' < "/proc/\$SESS_PID/environ" | grep '^DBUS_SESSION_BUS_ADDRESS=' | head -1)
+        [ -n "\$DBUS_ADDR" ] && export "\$DBUS_ADDR"
+    fi
+    DISPLAY=:0 xfce4-session-logout --logout --fast >/dev/null 2>&1 || true
+    for _ in 1 2 3 4 5 6; do
+        pgrep -x "xfce4-session" >/dev/null 2>&1 || break
+        sleep 0.3
+    done
+fi
+
+# 2. Gracefully terminate any running PRoot processes first, then force-stop stragglers
+pkill -TERM -f "proot " 2>/dev/null || true
+sleep 0.5
+pkill -9 -f "proot " 2>/dev/null || true
+
+# 3. Stop display servers, VirGL, audio, window manager, and D-Bus
 pkill -9 -f "termux.x11" 2>/dev/null || true
 pkill -9 -f "virgl_test_server" 2>/dev/null || true
 vncserver -kill :1 2>/dev/null || true
@@ -1081,11 +1121,43 @@ pkill -9 -f "Xvnc" 2>/dev/null || true
 pkill -9 -x "pulseaudio" 2>/dev/null || true
 ${KILL_CMD} || true
 pkill -9 -f "dbus-daemon" 2>/dev/null || true
-rm -f "\$TERMUX_TMP/.X1-lock" "\$TERMUX_TMP/.X11-unix/X1" "\$TERMUX_TMP/.virgl_test" "\$TERMUX_TMP"/.xfsm-ICE-* 2>/dev/null || true
+
+# 4. Clean stale sockets and release wake lock
+rm -f "\$TERMUX_TMP/.X0-lock" "\$TERMUX_TMP/.X11-unix/X0" \
+      "\$TERMUX_TMP/.X1-lock" "\$TERMUX_TMP/.X11-unix/X1" \
+      "\$TERMUX_TMP/.virgl_test" "\$TERMUX_TMP"/.xfsm-ICE-* 2>/dev/null || true
+command -v termux-wake-unlock >/dev/null 2>&1 && termux-wake-unlock >/dev/null 2>&1 || true
 echo "Done."
 STOPEOF
     chmod +x ~/stop-linux.sh
     echo -e "  ${GREEN}[+]${NC} Created ~/stop-linux.sh"
+
+    # ---- shutdown-desktop.sh (safe detached shutdown triggered from desktop shortcut) ----
+    cat > ~/bin/shutdown-desktop.sh << 'SDEOF'
+#!/data/data/com.termux/files/usr/bin/bash
+echo ""
+echo "=============================================="
+echo "  Shutting down Linux Desktop in 3 seconds..."
+echo "  Close this window (or Ctrl+C) to cancel."
+echo "=============================================="
+echo ""
+for sec in 3 2 1; do
+    printf "\r  Closing in %d... " "$sec"
+    sleep 1
+done
+echo ""
+echo "  Stopping desktop, PRoot, VirGL, audio & X11..."
+
+# Detach from the desktop terminal so killing XFCE/X11 does not interrupt cleanup
+nohup bash -c '
+    bash "$HOME/stop-linux.sh" >/dev/null 2>&1
+    am start --user 0 -n com.termux/.app.TermuxActivity >/dev/null 2>&1 || true
+' >/dev/null 2>&1 </dev/null &
+disown 2>/dev/null || true
+sleep 1
+SDEOF
+    chmod +x ~/bin/shutdown-desktop.sh
+    echo -e "  ${GREEN}[+]${NC} Created ~/bin/shutdown-desktop.sh"
 }
 
 # ============== STEP 11: XFCE MODERN THEME ==============
@@ -1393,8 +1465,23 @@ Type=Application
 Terminal=false
 EOF
 
+    local shutdown_exec="${term_cmd} -e \"bash ${HOME}/bin/shutdown-desktop.sh\""
+    if [ "$term_cmd" = "xfce4-terminal" ]; then
+        shutdown_exec="xfce4-terminal --geometry=52x10 --title=\"Shut Down Desktop\" -e \"bash ${HOME}/bin/shutdown-desktop.sh\""
+    fi
+
+    cat > ~/Desktop/Shutdown.desktop << EOF
+[Desktop Entry]
+Name=Shut Down Desktop
+Comment=Gracefully close XFCE4, Ubuntu PRoot, VirGL, PulseAudio, and Termux:X11
+Exec=${shutdown_exec}
+Icon=system-shutdown
+Type=Application
+Terminal=false
+EOF
+
     chmod +x ~/Desktop/*.desktop 2>/dev/null || true
-    echo -e "  ${GREEN}[+]${NC} Shortcuts: Firefox, Files, Terminal, Ubuntu Container, GPU Test"
+    echo -e "  ${GREEN}[+]${NC} Shortcuts: Firefox, Files, Terminal, Ubuntu Container, GPU Test, Shut Down Desktop"
 }
 
 # ============== VNC (OPTIONAL) ==============
