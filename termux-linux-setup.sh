@@ -1169,7 +1169,35 @@ step_theme_xfce() {
     mkdir -p ~/.config/xfce4/xfconf/xfce-perchannel-xml \
              ~/.config/autostart \
              ~/.config/fontconfig/conf.d \
+             ~/.config/gtk-3.0 \
              ~/.local/share/themes
+
+    # High-contrast, touch-friendly tablet panel styling
+    cat > ~/.config/gtk-3.0/gtk.css << 'CSSEOF'
+/* DroidDesk tablet panel styling */
+.xfce4-panel {
+    background-color: rgba(24, 26, 38, 0.96);
+    color: #f8f8f2;
+    font-size: 13pt;
+    font-weight: 500;
+}
+.xfce4-panel button {
+    color: #f8f8f2;
+    padding: 6px 12px;
+    border-radius: 8px;
+}
+.xfce4-panel button:hover {
+    background-color: rgba(255, 255, 255, 0.14);
+}
+.xfce4-panel button:checked,
+.xfce4-panel button:active {
+    background-color: rgba(233, 84, 32, 0.45);
+    color: #ffffff;
+}
+.xfce4-panel label {
+    color: #f8f8f2;
+}
+CSSEOF
 
     # Fix Android proportional font fallback for "monospace" in terminals
     cat > ~/.config/fontconfig/conf.d/60-droiddesk-monospace.conf << 'FCEOF'
@@ -1310,16 +1338,22 @@ xfconf-query -c xfwm4 -p /general/theme -n -t string -s "Default-xhdpi" 2>/dev/n
 
 xfconf-query -c xfce4-panel -p /panels/dark-mode -n -t bool -s true 2>/dev/null || true
 xfconf-query -c xfce4-panel -p /panels/panel-1/position -n -t string -s "p=8;x=0;y=0" 2>/dev/null || true
-xfconf-query -c xfce4-panel -p /panels/panel-1/size -n -t int -s 48 2>/dev/null || true
+xfconf-query -c xfce4-panel -p /panels/panel-1/size -n -t uint -s 76 2>/dev/null || true
+xfconf-query -c xfce4-panel -p /panels/panel-1/icon-size -n -t uint -s 48 2>/dev/null || true
+xfconf-query -c xfce4-panel -p /panels/panel-1/length -n -t double -s 100.0 2>/dev/null || true
 xfconf-query -c xfce4-panel -p /panels/panel-1/position-locked -n -t bool -s true 2>/dev/null || true
-xfconf-query -c xfce4-panel -p /panels/panel-1/background-style -n -t int -s 1 2>/dev/null || true
-xfconf-query -c xfce4-panel -p /panels/panel-1/background-rgba -n \
-    -t double -s 0.12 -t double -s 0.12 -t double -s 0.18 -t double -s 0.92 2>/dev/null || true
+xfconf-query -c xfce4-panel -p /panels/panel-1/background-style -n -t uint -s 0 2>/dev/null || true
 
-xfconf-query -c xfce4-panel -p /panels/panel-2/size -n -t int -s 32 2>/dev/null || true
-xfconf-query -c xfce4-panel -p /panels/panel-2/background-style -n -t int -s 1 2>/dev/null || true
-xfconf-query -c xfce4-panel -p /panels/panel-2/background-rgba -n \
-    -t double -s 0.10 -t double -s 0.10 -t double -s 0.14 -t double -s 0.95 2>/dev/null || true
+if xfconf-query -c xfce4-panel -p /panels/panel-2/plugin-ids >/dev/null 2>&1; then
+    SCREEN_W=$(xrandr 2>/dev/null | awk '/ connected/{match($0, /[0-9]+x[0-9]+/); if (RSTART) { split(substr($0, RSTART, RLENGTH), a, "x"); print a[1]; exit }}')
+    xfconf-query -c xfce4-panel -p /panels/panel-2/position -n -t string -s "p=7;x=${SCREEN_W:-2960};y=0" 2>/dev/null || true
+    xfconf-query -c xfce4-panel -p /panels/panel-2/size -n -t uint -s 68 2>/dev/null || true
+    xfconf-query -c xfce4-panel -p /panels/panel-2/icon-size -n -t uint -s 48 2>/dev/null || true
+    xfconf-query -c xfce4-panel -p /panels/panel-2/position-locked -n -t bool -s true 2>/dev/null || true
+    xfconf-query -c xfce4-panel -p /panels/panel-2/background-style -n -t uint -s 0 2>/dev/null || true
+    xfconf-query -c xfce4-panel -p /panels/panel-2/autohide-behavior -n -t uint -s 1 2>/dev/null || true
+fi
+xfce4-panel -r >/dev/null 2>&1 &
 
 if [ -f "$WALLPAPER" ]; then
     # Detect connected XRandR monitor name (e.g. 'builtin' on Termux:X11) and create properties
