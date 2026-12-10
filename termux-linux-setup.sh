@@ -35,8 +35,9 @@ TERMUX_TMP="${TMPDIR:-${TERMUX_PREFIX}/tmp}"
 LOG_FILE="$HOME/droiddesk-setup.log"
 SDCARD_LOG="/sdcard/Download/droiddesk-setup.log"
 
-# Optional wallpaper URL (falls back cleanly to generated dark gradient)
-WALLPAPER_URL="https://wallpapercave.com/download/ubuntu-4k-wallpapers-wp8303186"
+# Optional custom wallpaper URL (leave empty to generate native-res dark gradient cleanly;
+# override with: WALLPAPER_URL="https://..." bash setup.sh)
+WALLPAPER_URL="${WALLPAPER_URL:-}"
 
 # Display defaults (auto-detected via Android getprop; override via XFCE_DPI=<n>)
 XFCE_DPI="${XFCE_DPI:-}"
@@ -1280,17 +1281,18 @@ NoDisplay=true
 X-GNOME-Autostart-enabled=true
 AREOF
 
-    # ---- Wallpaper: curl -4 download -> ImageMagick 7 gradient fallback -> skip ----
+    # ---- Wallpaper: optional custom URL -> native-res ImageMagick 7 dark gradient ----
     WALLPAPER_FILE="$HOME/.config/linux-wallpaper.jpg"
     WALLPAPER_OK=false
 
     if [ -n "$WALLPAPER_URL" ] && command -v curl >/dev/null 2>&1; then
-        run_logged "Downloading wallpaper (timeout: 20s)..." \
-            curl -4 -fsSL --max-time 20 -o "$WALLPAPER_FILE" "$WALLPAPER_URL" || true
-        if [ -f "$WALLPAPER_FILE" ] && [ "$(wc -c < "$WALLPAPER_FILE" 2>/dev/null || echo 0)" -gt 10240 ]; then
+        if curl -4 -fsSL --max-time 20 -o "$WALLPAPER_FILE" "$WALLPAPER_URL" >> "$LOG_FILE" 2>&1 && \
+           [ -f "$WALLPAPER_FILE" ] && [ "$(wc -c < "$WALLPAPER_FILE" 2>/dev/null || echo 0)" -gt 10240 ]; then
+            echo -e "  ${GREEN}[+]${NC} Custom wallpaper downloaded"
             WALLPAPER_OK=true
         else
             rm -f "$WALLPAPER_FILE"
+            echo -e "  ${YELLOW}[!]${NC} Custom wallpaper URL unavailable — generating dark gradient instead"
         fi
     fi
 
