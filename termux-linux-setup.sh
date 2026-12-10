@@ -1528,16 +1528,14 @@ WSTOPEOF
         "$im_cmd" -size 192x192 xc:none \
             -fill "#2C001E" -draw "roundrectangle 10,10 182,182 36,36" \
             -fill none -stroke "#E95420" -strokewidth 6 -draw "roundrectangle 14,14 178,178 34,34" \
-            -fill none -stroke "#50FA7B" -strokewidth 12 -strokelinecap round -strokelinejoin round \
-            -draw "polyline 52,66 86,96 52,126" \
-            -draw "line 98,126 140,126" \
+            -fill none -stroke "#50FA7B" -strokewidth 12 \
+            -draw "stroke-linecap round stroke-linejoin round polyline 52,66 86,96 52,126 line 98,126 140,126" \
             "$HOME/.shortcuts/icons/Ubuntu Shell.png" 2>/dev/null || true
 
         "$im_cmd" -size 192x192 xc:none \
             -fill "#D93025" -draw "circle 96,96 96,10" \
-            -fill none -stroke "#FFFFFF" -strokewidth 14 -strokelinecap round \
-            -draw "arc 54,54 138,138 -55,235" \
-            -draw "line 96,44 96,92" \
+            -fill none -stroke "#FFFFFF" -strokewidth 14 \
+            -draw "stroke-linecap round arc 54,54 138,138 -55,235 line 96,44 96,92" \
             "$HOME/.shortcuts/icons/Stop Linux Desktop.png" 2>/dev/null || true
     fi
 
