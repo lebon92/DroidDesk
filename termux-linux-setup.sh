@@ -409,10 +409,11 @@ step_desktop() {
     # Always install official mesa + matching libc++ + the right Vulkan loader
     # upfront (vulkan-loader-android and vulkan-loader-generic conflict with each other:
     # Mali uses Android's vendor Vulkan via vulkan-loader-android; Adreno Turnip needs vulkan-loader-generic).
+    # Trailing '-' tells apt to atomically replace the conflicting loader if already installed.
     if [ "$GPU_DRIVER" = "freedreno" ]; then
-        install_pkg "libc++ mesa vulkan-loader-generic" "Official Mesa, libc++ & Generic Vulkan Loader"
+        install_pkg "libc++ mesa vulkan-loader-generic vulkan-loader-android-" "Official Mesa, libc++ & Generic Vulkan Loader"
     else
-        install_pkg "libc++ mesa vulkan-loader-android" "Official Mesa, libc++ & Android Vulkan Loader"
+        install_pkg "libc++ mesa vulkan-loader-android vulkan-loader-generic-" "Official Mesa, libc++ & Android Vulkan Loader"
     fi
 
     if [ "$DE_CHOICE" == "1" ]; then
@@ -450,16 +451,11 @@ step_gpu() {
 
     if [ "$GPU_DRIVER" == "mali_virgl" ]; then
         # ARM Mali (MediaTek/Exynos): VirGL + Google ANGLE (Vulkan & GLES backends)
-        # Keep vulkan-loader-android so Android's native Mali Vulkan is exposed.
         install_pkg "angle-android" "Google ANGLE (Vulkan/GLES bridge)"
         install_pkg "virglrenderer-android" "VirGL Renderer Android"
-        install_pkg "vulkan-loader-android" "Android Vulkan Loader"
     elif [ "$GPU_DRIVER" == "freedreno" ]; then
-        # Qualcomm Adreno: Turnip ICD requires vulkan-loader-generic (conflicts with vulkan-loader-android)
-        install_pkg "vulkan-loader-generic" "Generic Vulkan Loader (for Turnip)"
+        # Qualcomm Adreno: Turnip ICD (uses vulkan-loader-generic installed in Step 4)
         install_pkg "mesa-vulkan-icd-freedreno" "Turnip Adreno Vulkan Driver"
-    else
-        install_pkg "vulkan-loader-android" "Android Vulkan Loader"
     fi
 }
 
@@ -584,7 +580,8 @@ cat > /usr/local/bin/gpu-run << 'PGPURUN'
 # - ARM Mali (MediaTek/Exynos): routes via VirGL + ANGLE over /tmp/.virgl_test
 if [ $# -eq 0 ]; then
     echo "Usage: gpu-run <command> [args...]"
-    echo "Example: gpu-run glxinfo -B"
+    echo "Example: gpu-run glxgears -info"
+    echo "         gpu-run eglinfo -B"
     exit 1
 fi
 if [ "${GALLIUM_DRIVER:-}" = "zink" ] && [ -e /dev/kgsl-3d0 ]; then
@@ -1235,22 +1232,30 @@ WALLPAPER="$HOME/.config/linux-wallpaper.jpg"
 
 sleep 4
 
-xfconf-query -c xsettings -p /Net/ThemeName -s "Adwaita-dark" 2>/dev/null || true
-xfconf-query -c xfwm4 -p /general/theme -s "Default-xhdpi" 2>/dev/null || true
+xfconf-query -c xsettings -p /Net/ThemeName -n -t string -s "Adwaita-dark" 2>/dev/null || true
+xfconf-query -c xfwm4 -p /general/theme -n -t string -s "Default-xhdpi" 2>/dev/null || true
 
-xfconf-query -c xfce4-panel -p /panels/panel-1/position -s "p=8;x=0;y=0" 2>/dev/null || true
-xfconf-query -c xfce4-panel -p /panels/panel-1/size -t int -s 48 2>/dev/null || true
-xfconf-query -c xfce4-panel -p /panels/panel-1/position-locked -s true 2>/dev/null || true
-xfconf-query -c xfce4-panel -p /panels/panel-1/background-style -t int -s 1 2>/dev/null || true
-xfconf-query -c xfce4-panel -p /panels/panel-1/background-rgba \
+xfconf-query -c xfce4-panel -p /panels/dark-mode -n -t bool -s true 2>/dev/null || true
+xfconf-query -c xfce4-panel -p /panels/panel-1/position -n -t string -s "p=8;x=0;y=0" 2>/dev/null || true
+xfconf-query -c xfce4-panel -p /panels/panel-1/size -n -t int -s 48 2>/dev/null || true
+xfconf-query -c xfce4-panel -p /panels/panel-1/position-locked -n -t bool -s true 2>/dev/null || true
+xfconf-query -c xfce4-panel -p /panels/panel-1/background-style -n -t int -s 1 2>/dev/null || true
+xfconf-query -c xfce4-panel -p /panels/panel-1/background-rgba -n \
     -t double -s 0.12 -t double -s 0.12 -t double -s 0.18 -t double -s 0.92 2>/dev/null || true
 
-xfconf-query -c xfce4-panel -p /panels/panel-2/size -t int -s 32 2>/dev/null || true
-xfconf-query -c xfce4-panel -p /panels/panel-2/background-style -t int -s 1 2>/dev/null || true
-xfconf-query -c xfce4-panel -p /panels/panel-2/background-rgba \
+xfconf-query -c xfce4-panel -p /panels/panel-2/size -n -t int -s 32 2>/dev/null || true
+xfconf-query -c xfce4-panel -p /panels/panel-2/background-style -n -t int -s 1 2>/dev/null || true
+xfconf-query -c xfce4-panel -p /panels/panel-2/background-rgba -n \
     -t double -s 0.10 -t double -s 0.10 -t double -s 0.14 -t double -s 0.95 2>/dev/null || true
 
 if [ -f "$WALLPAPER" ]; then
+    # Detect connected XRandR monitor name (e.g. 'builtin' on Termux:X11) and create properties
+    MONITORS=$(xrandr 2>/dev/null | awk '/ connected/{print $1}')
+    for mon in ${MONITORS:-builtin 0}; do
+        xfconf-query -c xfce4-desktop -p "/backdrop/screen0/monitor${mon}/workspace0/last-image" -n -t string -s "$WALLPAPER" 2>/dev/null || true
+        xfconf-query -c xfce4-desktop -p "/backdrop/screen0/monitor${mon}/workspace0/image-style" -n -t int -s 5 2>/dev/null || true
+        xfconf-query -c xfce4-desktop -p "/backdrop/screen0/monitor${mon}/workspace0/color-style" -n -t int -s 0 2>/dev/null || true
+    done
     for prop in $(xfconf-query -c xfce4-desktop -lv 2>/dev/null | grep "last-image" | awk '{print $1}'); do
         xfconf-query -c xfce4-desktop -p "$prop" -s "$WALLPAPER" 2>/dev/null || true
     done
