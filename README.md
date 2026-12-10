@@ -1,16 +1,29 @@
-# DroidDesk
+# DroidDesk (Galaxy Tab & MediaTek / ARM Mali Enhanced Fork)
 
-Run a full Linux desktop on any Android phone. Not a terminal. Not an emulator. A complete desktop environment with direct kernel access -- VS Code, Blender, Metasploit, local AI, all of it.
+Run a full Linux desktop on Android phones and tablets — **enhanced and tuned for Samsung Galaxy Tab devices powered by MediaTek Dimensity / ARM Mali GPUs** (such as the **Galaxy Tab S11 Ultra** with Dimensity 9400+ / Mali-G925 Immortalis and **Galaxy Tab S10 Ultra** with Dimensity 9300+), while remaining fully compatible with Qualcomm Snapdragon / Adreno devices.
 
-Connect your phone to a monitor and it becomes a Linux PC. Unplug it and your entire setup comes with you.
+Not an emulator. A complete native Termux + Termux:X11 + Ubuntu PRoot desktop environment with direct kernel access — VS Code, Firefox, LibreOffice, Blender, Wireshark, local AI, and more. Connect via USB-C to a monitor (or use your tablet's 14.6" display directly) and it becomes a portable Linux workstation.
 
 > [!IMPORTANT]
 > DroidDesk is an independent GPL-3.0 open-source project that incorporates
 > modified Termux:X11 components. It is not affiliated with or endorsed by
 > Termux, Termux:X11, TUR, Canonical, or Ubuntu.
 >
-> - **Source and licenses:** <https://github.com/orailnoor/DroidDesk>
+> - **This fork:** <https://github.com/lebon92/DroidDesk>
+> - **Upstream source and licenses:** <https://github.com/orailnoor/DroidDesk>
 > - **Termux:X11 upstream:** <https://github.com/termux/termux-x11>
+
+## Galaxy Tab & MediaTek / ARM Mali Enhancements
+
+Upstream DroidDesk assumed all Samsung devices used Qualcomm Adreno GPUs and forced Turnip/Zink + legacy `mesa-zink`, which breaks on MediaTek Dimensity / ARM Mali hardware. This fork includes full hardware-aware fixes and optimizations:
+
+- **Accurate Mali / MediaTek GPU detection:** Inspects `ro.hardware.egl`, `ro.hardware.vulkan`, `/dev/mali0`, `/dev/kgsl-3d0`, and SoC properties instead of guessing GPU vendor from brand name.
+- **Mali-native dual-tier graphics pipeline:** Uses official Termux `mesa` + matching `libc++` (`llvmpipe`/`swrast`, compositing off) for a crash-free XFCE4 desktop shell (Mali Vulkan drivers omit desktop features like `fillModeNonSolid` and `shaderClipDistance` required by direct Zink), paired with **`virglrenderer-android` + Google `angle-android`** (`--angle-vulkan` → `--angle-gl` → native GLES fallback) and a **`gpu-run <app>`** wrapper for on-demand Mali hardware 3D acceleration in both native Termux and Ubuntu PRoot.
+- **No conflicting legacy Mesa / Vulkan packages:** Never installs TUR's legacy `mesa-zink` (`22.0.5`, which removes official `mesa 26.x`), and installs the correct Vulkan loader per GPU (`vulkan-loader-android` on Mali vs `vulkan-loader-generic` + Turnip on Adreno).
+- **Galaxy Tab HiDPI & terminal polish:** Automatically detects tablets via `ro.build.characteristics` + `ro.sf.lcd_density` (without privileged `wm` calls), applies `144 DPI` HiDPI scaling (`2960×1848` / `2560×1600` wallpaper, `Default-xhdpi` theme), and adds a `DejaVu Sans Mono` fontconfig rule to prevent Android's proportional monospace fallback.
+- **Fast CDN mirrors & self-healing installs:** Pins Termux's Cloudflare CDN mirrors (`packages-cf.termux.dev` for `main` and `x11-repo`, `tur.kcubeterm.com` for `tur-repo`) with IPv4 + 25s timeouts + retries to avoid stalled IPv6 community mirrors, refreshes indexes after adding repos, auto-repairs `dpkg`, logs to `~/droiddesk-setup.log`, and cleans up child processes & wake locks on `Ctrl+C`.
+- **Android 12–17 & modern `proot-distro 5.4+` readiness:** Uses `containers/<distro>/rootfs` + `--shared-tmp`, Ubuntu 24.04/26.04 Mesa packages (`libgl1`, `libglx-mesa0`, `libgl1-mesa-dri`, `mesa-vulkan-drivers`), AAudio PulseAudio sink + TCP bridge for PRoot audio, `dbus-launch --exit-with-session xfce4-session`, real Termux `$HOME` paths in `.desktop` shortcuts, and automatic `--no-sandbox` + icon path rewriting in the PRoot menu bridge.
+- **Android app runtime fixes:** Fixed `MESA_LOADER_DRIVER_OVERRIDE` (`swrast` instead of `llvmpipe`) in `ChrootRuntime.kt` and added `/dev/kgsl-3d0` GPU detection + IPv4 apt config in `RootfsManager.kt`.
 
 
 ## What This Actually Runs
@@ -48,9 +61,9 @@ Download the latest release APK from the Releases tab and sideload it to begin.
 
 ## Requirements
 
-- Any Android phone (ARM64)
+- Any ARM64 Android phone or tablet (specifically tuned for **Samsung Galaxy Tab S10/S11 Ultra** and other **MediaTek Dimensity / ARM Mali** devices, as well as Qualcomm Snapdragon / Adreno)
 - [Termux](https://f-droid.org/en/packages/com.termux/) (install from F-Droid, not Play Store)
-- [Termux-X11](https://github.com/termux/termux-x11/releases/tag/nightly) (for on-phone display)
+- [Termux-X11](https://github.com/termux/termux-x11/releases/tag/nightly) (for on-device display)
 
 ### For Monitor Output ( Optional )
 
@@ -94,15 +107,15 @@ bash setup.sh
 ```
 
 The script will:
-1. Update Termux packages
-2. Add X11 and TUR repositories
-3. Install your chosen desktop environment (XFCE4/LXQt/MATE/KDE)
-4. Set up GPU acceleration (Turnip for Adreno, Zink fallback for others)
-5. Install Firefox, Git, Python, and core tools
-6. Set up a Proot Linux container (Ubuntu/Debian/Kali)
-7. Create the App Bridge for automatic menu syncing
-8. Apply a modern dark theme
-9. Optionally set up VNC for remote access
+1. Detect your device form factor (tablet/phone), SoC, and GPU (ARM Mali vs Qualcomm Adreno)
+2. Pin fast Cloudflare CDN Termux mirrors (IPv4) and update/repair packages
+3. Add and refresh X11 and TUR repositories
+4. Install Termux-X11, XFCE4, official Mesa + `libc++`, and the matching GPU stack (VirGL/ANGLE + `gpu-run` for Mali; Turnip/Zink for Adreno)
+5. Install Firefox, VS Code (`code-oss`), Git, Node.js, Python, and core tools
+6. Set up an Ubuntu PRoot container (`proot-distro 5.4+`, `--shared-tmp`, PulseAudio, `gpu-run`)
+7. Create the Proot App Menu Bridge v4 (with automatic `--no-sandbox` for Chromium/Electron apps)
+8. Apply a tablet/HiDPI-aware dark XFCE4 theme (`144 DPI` on Galaxy Tab, `DejaVu Sans Mono` fix)
+9. Optionally set up TigerVNC for remote access
 
 ### Step 4: Start the Desktop
 
@@ -147,7 +160,7 @@ sudo apt install realvnc-vnc-viewer
 Copy `pi-launch_phone.sh` to your Pi:
 
 ```bash
-curl -sL https://raw.githubusercontent.com/orailnoor/DroidDesk/main/pi-launch_phone.sh -o ~/pi-launch_phone.sh
+curl -sL https://raw.githubusercontent.com/lebon92/DroidDesk/main/pi-launch_phone.sh -o ~/pi-launch_phone.sh
 chmod +x ~/pi-launch_phone.sh
 ```
 

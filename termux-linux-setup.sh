@@ -38,8 +38,8 @@ SDCARD_LOG="/sdcard/Download/droiddesk-setup.log"
 # Optional wallpaper URL (falls back cleanly to generated dark gradient)
 WALLPAPER_URL="https://wallpapercave.com/download/ubuntu-4k-wallpapers-wp8303186"
 
-# Display defaults (auto-adjusted from `wm size` during hardware detection)
-XFCE_DPI="120"
+# Display defaults (auto-detected via Android getprop; override via XFCE_DPI=<n>)
+XFCE_DPI="${XFCE_DPI:-}"
 WALLPAPER_SIZE="1920x1080"
 
 # Runtime process tracking for clean Ctrl+C / SIGTERM cleanup
@@ -195,10 +195,17 @@ configure_fast_mirrors() {
         echo "deb https://tur.kcubeterm.com tur-packages tur" > "${apt_dir}/sources.list.d/tur.list"
     fi
     # Point Termux `pkg` to Cloudflare mirror too when available
-    if [ -f "${TERMUX_PREFIX}/etc/termux/mirrors/all/packages-cf.termux.dev" ]; then
-        ln -sf "${TERMUX_PREFIX}/etc/termux/mirrors/all/packages-cf.termux.dev" \
-            "${TERMUX_PREFIX}/etc/termux/chosen_mirrors" 2>/dev/null || true
-    fi
+    local cf_mirror
+    for cf_mirror in \
+        "${TERMUX_PREFIX}/etc/termux/mirrors/all/packages-cf.termux.dev" \
+        "${TERMUX_PREFIX}/etc/termux/mirrors/north_america/packages-cf.termux.dev" \
+        "${TERMUX_PREFIX}/etc/termux/mirrors/default"
+    do
+        if [ -f "$cf_mirror" ]; then
+            ln -sf "$cf_mirror" "${TERMUX_PREFIX}/etc/termux/chosen_mirrors" 2>/dev/null || true
+            break
+        fi
+    done
 }
 
 repair_dpkg_state() {
@@ -299,23 +306,40 @@ setup_environment() {
     fi
     echo ""
 
-    # Detect screen dimensions for tablet vs phone HiDPI defaults
-    local wm_size
-    wm_size=$(wm size 2>/dev/null | grep -oE '[0-9]+x[0-9]+' | tail -n 1 || echo "")
-    if [ -n "$wm_size" ]; then
-        local w=${wm_size%x*}
-        local h=${wm_size#*x}
-        if [ "$w" -lt "$h" ]; then
-            WALLPAPER_SIZE="${h}x${w}"
+    # Detect form factor & density using Android properties readable inside Termux
+    # (Avoids `wm size`, which fails with SecurityException from unprivileged Termux.)
+    local characteristics lcd_density is_tablet=false
+    characteristics=$(getprop ro.build.characteristics 2>/dev/null || echo "")
+    lcd_density=$(getprop ro.sf.lcd_density 2>/dev/null || echo "0")
+
+    if [[ "${characteristics,,}" == *"tablet"* ]] || [[ "$DEVICE_MODEL" =~ ^SM-[XT] ]]; then
+        is_tablet=true
+    fi
+
+    if [ "$is_tablet" = true ]; then
+        if [[ "$DEVICE_MODEL" =~ ^SM-X9 ]] || [[ "$DEVICE_MODEL" =~ Ultra ]]; then
+            WALLPAPER_SIZE="2960x1848"
         else
-            WALLPAPER_SIZE="${w}x${h}"
+            WALLPAPER_SIZE="2560x1600"
         fi
-        if [ "${h:-0}" -ge 2500 ] || [ "${w:-0}" -ge 2500 ]; then
-            XFCE_DPI="144"
-        else
-            XFCE_DPI="120"
+        if [ -z "$XFCE_DPI" ]; then
+            if [ "${lcd_density:-0}" -ge 260 ] 2>/dev/null; then
+                XFCE_DPI="144"
+            else
+                XFCE_DPI="120"
+            fi
         fi
-        echo -e "  [*] Display : ${WHITE}${wm_size}${NC} -> XFCE DPI=${XFCE_DPI}, Wallpaper=${WALLPAPER_SIZE}"
+        echo -e "  [*] Form    : ${WHITE}Tablet${NC} (lcd_density=${lcd_density}) -> XFCE DPI=${XFCE_DPI}, Wallpaper=${WALLPAPER_SIZE}"
+    else
+        WALLPAPER_SIZE="1920x1080"
+        if [ -z "$XFCE_DPI" ]; then
+            if [ "${lcd_density:-0}" -ge 400 ] 2>/dev/null; then
+                XFCE_DPI="144"
+            else
+                XFCE_DPI="120"
+            fi
+        fi
+        echo -e "  [*] Form    : ${WHITE}Phone/Other${NC} (lcd_density=${lcd_density}) -> XFCE DPI=${XFCE_DPI}"
     fi
 
     if [ "${ANDROID_SDK:-0}" -ge 31 ] 2>/dev/null; then
@@ -382,8 +406,14 @@ step_desktop() {
     echo -e "${PURPLE}[Step ${CURRENT_STEP}/${TOTAL_STEPS}] Installing ${DE_NAME}...${NC}"
     echo ""
 
-    # Always install official mesa + matching libc++ before desktop packages
-    install_pkg "libc++ mesa" "Official Mesa & libc++"
+    # Always install official mesa + matching libc++ + the right Vulkan loader
+    # upfront (vulkan-loader-android and vulkan-loader-generic conflict with each other:
+    # Mali uses Android's vendor Vulkan via vulkan-loader-android; Adreno Turnip needs vulkan-loader-generic).
+    if [ "$GPU_DRIVER" = "freedreno" ]; then
+        install_pkg "libc++ mesa vulkan-loader-generic" "Official Mesa, libc++ & Generic Vulkan Loader"
+    else
+        install_pkg "libc++ mesa vulkan-loader-android" "Official Mesa, libc++ & Android Vulkan Loader"
+    fi
 
     if [ "$DE_CHOICE" == "1" ]; then
         install_pkg "xfce4" "XFCE4 Desktop"
@@ -416,17 +446,18 @@ step_gpu() {
 
     # Official `mesa` (v26+) already provides llvmpipe, virpipe, and zink.
     # Avoid legacy TUR `mesa-zink` (v22.0.5) which conflicts with and removes official `mesa`.
-    install_pkg "mesa libc++" "Official Mesa Core"
     install_pkg "mesa-demos" "Mesa Demos (glxinfo / glxgears)"
 
     if [ "$GPU_DRIVER" == "mali_virgl" ]; then
         # ARM Mali (MediaTek/Exynos): VirGL + Google ANGLE (Vulkan & GLES backends)
+        # Keep vulkan-loader-android so Android's native Mali Vulkan is exposed.
         install_pkg "angle-android" "Google ANGLE (Vulkan/GLES bridge)"
         install_pkg "virglrenderer-android" "VirGL Renderer Android"
         install_pkg "vulkan-loader-android" "Android Vulkan Loader"
     elif [ "$GPU_DRIVER" == "freedreno" ]; then
+        # Qualcomm Adreno: Turnip ICD requires vulkan-loader-generic (conflicts with vulkan-loader-android)
+        install_pkg "vulkan-loader-generic" "Generic Vulkan Loader (for Turnip)"
         install_pkg "mesa-vulkan-icd-freedreno" "Turnip Adreno Vulkan Driver"
-        install_pkg "vulkan-loader-android" "Android Vulkan Loader"
     else
         install_pkg "vulkan-loader-android" "Android Vulkan Loader"
     fi
@@ -507,7 +538,7 @@ echo 'Acquire::ForceIPv4 "true";' > /etc/apt/apt.conf.d/99-force-ipv4
 apt-get -o Acquire::http::Timeout=25 -o Acquire::https::Timeout=25 update -y
 apt-get -o Acquire::http::Timeout=25 -o Acquire::https::Timeout=25 install -y --no-install-recommends \
     ca-certificates \
-    mesa-utils libgl1 libglx-mesa0 libgl1-mesa-dri libegl1 libgles2 libvulkan1 \
+    mesa-utils libgl1 libglx-mesa0 libgl1-mesa-dri libegl1 libgles2 libvulkan1 mesa-vulkan-drivers \
     dbus-x11 x11-xserver-utils \
     sudo curl wget git htop nano
 BOOTEOF
@@ -548,21 +579,28 @@ fi
 
 cat > /usr/local/bin/gpu-run << 'PGPURUN'
 #!/bin/bash
-# Run a Linux GUI/3D app inside PRoot with Mali hardware acceleration via VirGL/ANGLE
+# Run a Linux GUI/3D app inside PRoot with GPU acceleration
+# - Qualcomm Adreno (already on Zink): passes through directly
+# - ARM Mali (MediaTek/Exynos): routes via VirGL + ANGLE over /tmp/.virgl_test
 if [ $# -eq 0 ]; then
     echo "Usage: gpu-run <command> [args...]"
     echo "Example: gpu-run glxinfo -B"
     exit 1
 fi
+if [ "${GALLIUM_DRIVER:-}" = "zink" ] && [ -e /dev/kgsl-3d0 ]; then
+    exec "$@"
+fi
 if [ ! -S /tmp/.virgl_test ]; then
     echo "[gpu-run] Warning: /tmp/.virgl_test not found (is start-x11.sh running?). Falling back to llvmpipe." >&2
     export LIBGL_ALWAYS_SOFTWARE=1
+    export MESA_LOADER_DRIVER_OVERRIDE=swrast
     export GALLIUM_DRIVER=llvmpipe
     exec "$@"
 fi
 unset LIBGL_ALWAYS_SOFTWARE
 unset MESA_LOADER_DRIVER_OVERRIDE
 unset VK_ICD_FILENAMES
+export VTEST_SOCKET_NAME="/tmp/.virgl_test"
 export GALLIUM_DRIVER=virpipe
 export MESA_GL_VERSION_OVERRIDE=4.3COMPAT
 export MESA_GLES_VERSION_OVERRIDE=3.2
@@ -720,6 +758,12 @@ for desktop_file in "$PROOT_APPS"/*.desktop; do
     if echo "$appname" | grep -qiE "libreoffice|soffice"; then
         APP_CMD="$CLEAN_EXEC --norestore --nofirststartwizard"
     fi
+    # Chromium/Electron apps refuse to run as root in PRoot without --no-sandbox
+    if echo "$appname $CLEAN_EXEC" | grep -qiE "(chromium|google-chrome|brave|microsoft-edge|code|discord|obsidian|cursor|electron)"; then
+        if [[ "$APP_CMD" != *"--no-sandbox"* ]]; then
+            APP_CMD="$APP_CMD --no-sandbox"
+        fi
+    fi
     if echo "$appname" | grep -qiE "blender|glmark|supertux|minetest|luanti|godot"; then
         USE_GPU_RUN="true"
     fi
@@ -763,6 +807,8 @@ WRAPEOF
     sed -i \
         -e "s|^Exec=.*|Exec=$wrapper|" \
         -e "s|^TryExec=.*|TryExec=$wrapper|" \
+        -e "s|^Icon=/usr/|Icon=${PROOT_ROOTFS}/usr/|" \
+        -e "s|^Icon=/opt/|Icon=${PROOT_ROOTFS}/opt/|" \
         -e '/^NoDisplay=/d' -e '/^Hidden=/d' \
         "$output"
     echo "NoDisplay=false" >> "$output"
@@ -779,8 +825,13 @@ echo "[+] Bridge: $SYNCED synced, $REMOVED removed."
 echo "    Rootfs: $PROOT_ROOTFS"
 echo "    Logs  : \$TERMUX_TMP/proot-<appname>.log"
 
-pgrep -x "xfce4-panel" >/dev/null 2>&1 && (xfce4-panel --restart >/dev/null 2>&1 &)
-pgrep -x "xfdesktop"   >/dev/null 2>&1 && (sleep 1; xfdesktop --reload >/dev/null 2>&1 &)
+if pgrep -x "xfce4-panel" >/dev/null 2>&1; then
+    xfce4-panel --restart >/dev/null 2>&1 &
+fi
+if pgrep -x "xfdesktop" >/dev/null 2>&1; then
+    (sleep 1; xfdesktop --reload >/dev/null 2>&1) &
+fi
+exit 0
 SYNCEOF
     chmod +x ~/proot-menu-sync.sh
     echo -e "  ${GREEN}[+]${NC} Created ~/proot-menu-sync.sh"
@@ -866,6 +917,7 @@ fi
 unset LIBGL_ALWAYS_SOFTWARE
 unset MESA_LOADER_DRIVER_OVERRIDE
 unset VK_ICD_FILENAMES
+export VTEST_SOCKET_NAME="\$VIRGL_SOCK"
 export GALLIUM_DRIVER=virpipe
 export MESA_GL_VERSION_OVERRIDE=4.3COMPAT
 export MESA_GLES_VERSION_OVERRIDE=3.2
@@ -939,15 +991,16 @@ if [ "\$GPU_DRIVER" = "mali_virgl" ] && command -v virgl_test_server_android >/d
     VIRGL_CHOICE="\${VIRGL_BACKEND:-auto}"
     start_virgl() {
         local flag="\$1"
-        rm -f "\$TERMUX_TMP/.virgl_test"
+        local sock="\$TERMUX_TMP/.virgl_test"
+        rm -f "\$sock"
         if [ -n "\$flag" ]; then
-            env -u LIBGL_ALWAYS_SOFTWARE -u MESA_LOADER_DRIVER_OVERRIDE -u GALLIUM_DRIVER virgl_test_server_android "\$flag" > "\$VIRGL_LOG" 2>&1 &
+            env -u LIBGL_ALWAYS_SOFTWARE -u MESA_LOADER_DRIVER_OVERRIDE -u GALLIUM_DRIVER virgl_test_server_android --socket-path "\$sock" "\$flag" > "\$VIRGL_LOG" 2>&1 &
         else
-            env -u LIBGL_ALWAYS_SOFTWARE -u MESA_LOADER_DRIVER_OVERRIDE -u GALLIUM_DRIVER virgl_test_server_android > "\$VIRGL_LOG" 2>&1 &
+            env -u LIBGL_ALWAYS_SOFTWARE -u MESA_LOADER_DRIVER_OVERRIDE -u GALLIUM_DRIVER virgl_test_server_android --socket-path "\$sock" > "\$VIRGL_LOG" 2>&1 &
         fi
         local vpid=\$!
         for _ in 1 2 3 4 5 6 7 8 9 10; do
-            if [ -S "\$TERMUX_TMP/.virgl_test" ] && kill -0 "\$vpid" 2>/dev/null; then
+            if [ -S "\$sock" ] && kill -0 "\$vpid" 2>/dev/null; then
                 return 0
             fi
             kill -0 "\$vpid" 2>/dev/null || return 1
@@ -1003,7 +1056,7 @@ fi
 export DISPLAY=:0
 
 # Bring Termux:X11 app to foreground if available
-am start --user 0 -n com.termux.x11/com.termux.x11.MainActivity >/dev/null 2>&1 || true
+am start --user 0 -n com.termux.x11/.MainActivity >/dev/null 2>&1 || true
 
 # Sync proot apps into XFCE menu (background, non-blocking)
 [ -f ~/proot-menu-sync.sh ] && (bash ~/proot-menu-sync.sh >/dev/null 2>&1 &)
@@ -1299,11 +1352,24 @@ EOF
 
     cat > ~/bin/test-mali-gpu.sh << 'TESTEOF'
 #!/data/data/com.termux/files/usr/bin/bash
+TERMUX_TMP="${TMPDIR:-/data/data/com.termux/files/usr/tmp}"
 echo "=== 1. Default Desktop Renderer ==="
 glxinfo -B 2>/dev/null | grep -E "OpenGL vendor|OpenGL renderer|OpenGL version" || echo "(glxinfo not available)"
 echo ""
 echo "=== 2. Hardware Accel (gpu-run / VirGL + ANGLE) ==="
-gpu-run glxinfo -B 2>/dev/null | grep -E "OpenGL vendor|OpenGL renderer|OpenGL version" || echo "(VirGL/ANGLE not active)"
+ACCEL_OUT=$(gpu-run glxinfo -B 2>&1 | grep -E "OpenGL vendor|OpenGL renderer|OpenGL version" || true)
+if [ -n "$ACCEL_OUT" ]; then
+    echo "$ACCEL_OUT"
+else
+    echo "(VirGL/ANGLE did not return a GL context)"
+fi
+if echo "$ACCEL_OUT" | grep -qi "llvmpipe" || [ -z "$ACCEL_OUT" ]; then
+    echo ""
+    echo "[!] Note: VirGL backend may need switching on some Mali drivers."
+    echo "    Try restarting X11 with: VIRGL_BACKEND=angle-gl bash ~/start-x11.sh"
+    echo "    or:                      VIRGL_BACKEND=native bash ~/start-x11.sh"
+    [ -s "$TERMUX_TMP/virgl.log" ] && { echo "    --- Last virgl.log lines ---"; tail -n 6 "$TERMUX_TMP/virgl.log" | sed 's/^/    | /'; }
+fi
 echo ""
 read -p "Press Enter to launch glxgears with gpu-run (close window to exit)..."
 gpu-run glxgears
