@@ -56,6 +56,10 @@ if [ -n "${PANEL1_SIZE}${PANEL1_ICON_SIZE}${PANEL2_SIZE}${PANEL2_ICON_SIZE}${DES
     UI_USER_OVERRIDDEN=true
 fi
 
+# X11 keyboard layout (auto-detected from Android locale; override via XKB_LAYOUT=fr)
+XKB_LAYOUT="${XKB_LAYOUT:-}"
+XKB_VARIANT="${XKB_VARIANT:-}"
+
 # Runtime process tracking for clean Ctrl+C / SIGTERM cleanup
 ACTIVE_BG_PID=""
 ACTIVE_STEP_LOG=""
@@ -382,6 +386,39 @@ setup_environment() {
         echo -e "  [*] Form    : ${WHITE}Phone/Compact (${UI_PROFILE})${NC} (lcd_density=${lcd_density}) -> DPI=${XFCE_DPI}, Panel=${PANEL1_SIZE}px, Icons=${DESKTOP_ICON_SIZE}px"
     fi
 
+    # Auto-detect X11 XKB keyboard layout from Android locale so Ctrl/Alt/Super shortcuts
+    # on physical AZERTY/QWERTZ/international keyboards match the physical key labels
+    local android_locale
+    android_locale=$(getprop persist.sys.locale 2>/dev/null || true)
+    [ -z "$android_locale" ] && android_locale=$(getprop ro.product.locale 2>/dev/null || true)
+    [ -z "$android_locale" ] && android_locale=$(getprop persist.sys.language 2>/dev/null || true)
+    if [ -z "$XKB_LAYOUT" ]; then
+        case "${android_locale,,}" in
+            fr-be*|fr_be*|nl-be*|nl_be*) XKB_LAYOUT="be" ;;
+            fr-ch*|fr_ch*)               XKB_LAYOUT="ch"; XKB_VARIANT="${XKB_VARIANT:-fr}" ;;
+            de-ch*|de_ch*)               XKB_LAYOUT="ch"; XKB_VARIANT="${XKB_VARIANT:-de}" ;;
+            fr-ca*|fr_ca*)               XKB_LAYOUT="ca" ;;
+            fr*)                         XKB_LAYOUT="fr" ;;
+            de*)                         XKB_LAYOUT="de" ;;
+            es-419*|es-mx*|es-ar*|es-co*|es-cl*|es-pe*) XKB_LAYOUT="latam" ;;
+            es*)                         XKB_LAYOUT="es" ;;
+            it*)                         XKB_LAYOUT="it" ;;
+            pt-br*|pt_br*)               XKB_LAYOUT="br" ;;
+            pt*)                         XKB_LAYOUT="pt" ;;
+            en-gb*|en_gb*)               XKB_LAYOUT="gb" ;;
+            pl*)                         XKB_LAYOUT="pl" ;;
+            sv*)                         XKB_LAYOUT="se" ;;
+            da*)                         XKB_LAYOUT="dk" ;;
+            nb*|nn*|no*)                 XKB_LAYOUT="no" ;;
+            fi*)                         XKB_LAYOUT="fi" ;;
+            tr*)                         XKB_LAYOUT="tr" ;;
+            cs*)                         XKB_LAYOUT="cz" ;;
+            hu*)                         XKB_LAYOUT="hu" ;;
+            *)                           XKB_LAYOUT="us" ;;
+        esac
+    fi
+    echo -e "  [*] Keymap  : ${WHITE}${XKB_LAYOUT}${XKB_VARIANT:+ (${XKB_VARIANT})}${NC} (locale=${android_locale:-unknown})"
+
     if [ "${ANDROID_SDK:-0}" -ge 31 ] 2>/dev/null; then
         echo -e "  ${YELLOW}[!] Android ${ANDROID_VERSION}: Ensure 'Disable child process restrictions' is ON${NC}"
         echo -e "      ${YELLOW}in Developer Options so Android doesn't kill X11/PRoot sessions.${NC}"
@@ -436,6 +473,7 @@ step_x11() {
 
     install_pkg "termux-x11-nightly" "Termux-X11 Display Server"
     install_pkg "xorg-xrandr" "XRandR"
+    install_pkg "xorg-setxkbmap" "XKB Keyboard Layout Utility"
     install_pkg "dbus" "D-Bus"
     install_pkg "xclip" "XClip (clipboard support)"
 }
@@ -1092,6 +1130,22 @@ if [ "\$X11_READY" -ne 1 ]; then
 fi
 export DISPLAY=:0
 
+# Apply X11 XKB keyboard layout (fixes Ctrl/Alt shortcuts on AZERTY/QWERTZ/international physical keyboards)
+if command -v setxkbmap >/dev/null 2>&1; then
+    if [ -n "\${XKB_LAYOUT:-}" ]; then
+        LAUNCH_XKB_LAYOUT="\$XKB_LAYOUT"
+        LAUNCH_XKB_VARIANT="\${XKB_VARIANT:-}"
+    else
+        LAUNCH_XKB_LAYOUT="${XKB_LAYOUT:-us}"
+        LAUNCH_XKB_VARIANT="${XKB_VARIANT}"
+    fi
+    if [ -n "\$LAUNCH_XKB_VARIANT" ]; then
+        setxkbmap -model pc105 -layout "\$LAUNCH_XKB_LAYOUT" -variant "\$LAUNCH_XKB_VARIANT" >/dev/null 2>&1 || true
+    else
+        setxkbmap -model pc105 -layout "\$LAUNCH_XKB_LAYOUT" >/dev/null 2>&1 || true
+    fi
+fi
+
 # Bring Termux:X11 app to foreground if available
 am start --user 0 -n com.termux.x11/.MainActivity >/dev/null 2>&1 || true
 
@@ -1224,6 +1278,8 @@ DESKTOP_ICON_SIZE="${DESKTOP_ICON_SIZE:-48}"
 PANEL_FONT_PT="${PANEL_FONT_PT:-11pt}"
 PANEL_BTN_PAD="${PANEL_BTN_PAD:-4px 8px}"
 CURSOR_SIZE="${CURSOR_SIZE:-24}"
+XKB_LAYOUT="${XKB_LAYOUT:-us}"
+XKB_VARIANT="${XKB_VARIANT:-}"
 UIEOF
 
     # High-contrast, responsive panel styling (scaled to detected form factor)
@@ -1336,6 +1392,19 @@ XWEOF
   <property name="title-mode" type="uint" value="0"/>
 </channel>
 TERMEOF
+
+    # ---- Keyboard layout (matches detected physical keyboard locale) ----
+    cat > ~/.config/xfce4/xfconf/xfce-perchannel-xml/keyboard-layout.xml << KBLEOF
+<?xml version="1.0" encoding="UTF-8"?>
+<channel name="keyboard-layout" version="1.0">
+  <property name="Default" type="empty">
+    <property name="XkbDisable" type="bool" value="false"/>
+    <property name="XkbModel" type="string" value="pc105"/>
+    <property name="XkbLayout" type="string" value="${XKB_LAYOUT:-us}"/>
+    <property name="XkbVariant" type="string" value="${XKB_VARIANT:-}"/>
+  </property>
+</channel>
+KBLEOF
 
     # ---- Keyboard shortcuts ----
     cat > ~/.config/xfce4/xfconf/xfce-perchannel-xml/xfce4-keyboard-shortcuts.xml << 'KBEOF'
@@ -1483,6 +1552,17 @@ fi
 
 xfconf-query -c xsettings -p /Net/ThemeName -n -t string -s "Adwaita-dark" 2>/dev/null || true
 xfconf-query -c xfwm4 -p /general/theme -n -t string -s "Default-xhdpi" 2>/dev/null || true
+xfconf-query -c keyboard-layout -p /Default/XkbDisable -n -t bool -s false 2>/dev/null || true
+xfconf-query -c keyboard-layout -p /Default/XkbModel -n -t string -s "pc105" 2>/dev/null || true
+xfconf-query -c keyboard-layout -p /Default/XkbLayout -n -t string -s "${XKB_LAYOUT:-us}" 2>/dev/null || true
+xfconf-query -c keyboard-layout -p /Default/XkbVariant -n -t string -s "${XKB_VARIANT:-}" 2>/dev/null || true
+if command -v setxkbmap >/dev/null 2>&1; then
+    if [ -n "${XKB_VARIANT:-}" ]; then
+        setxkbmap -model pc105 -layout "${XKB_LAYOUT:-us}" -variant "${XKB_VARIANT}" 2>/dev/null || true
+    else
+        setxkbmap -model pc105 -layout "${XKB_LAYOUT:-us}" 2>/dev/null || true
+    fi
+fi
 
 xfconf-query -c xfce4-panel -p /panels/dark-mode -n -t bool -s true 2>/dev/null || true
 xfconf-query -c xfce4-panel -p /panels/panel-1/position -n -t string -s "p=8;x=0;y=0" 2>/dev/null || true
