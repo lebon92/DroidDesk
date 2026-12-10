@@ -1346,7 +1346,7 @@ xfconf-query -c xfce4-panel -p /panels/panel-1/background-style -n -t uint -s 0 
 
 if xfconf-query -c xfce4-panel -p /panels/panel-2/plugin-ids >/dev/null 2>&1; then
     SCREEN_W=$(xrandr 2>/dev/null | awk '/ connected/{match($0, /[0-9]+x[0-9]+/); if (RSTART) { split(substr($0, RSTART, RLENGTH), a, "x"); print a[1]; exit }}')
-    xfconf-query -c xfce4-panel -p /panels/panel-2/position -n -t string -s "p=7;x=${SCREEN_W:-2960};y=0" 2>/dev/null || true
+    xfconf-query -c xfce4-panel -p /panels/panel-2/position -n -t string -s "p=2;x=${SCREEN_W:-2960};y=0" 2>/dev/null || true
     xfconf-query -c xfce4-panel -p /panels/panel-2/size -n -t uint -s 68 2>/dev/null || true
     xfconf-query -c xfce4-panel -p /panels/panel-2/icon-size -n -t uint -s 48 2>/dev/null || true
     xfconf-query -c xfce4-panel -p /panels/panel-2/position-locked -n -t bool -s true 2>/dev/null || true
