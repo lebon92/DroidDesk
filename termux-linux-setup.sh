@@ -1320,8 +1320,8 @@ KBEOF
       <property name="show-trash" type="bool" value="true"/>
       <property name="show-removable" type="bool" value="true"/>
     </property>
-    <property name="icon-size" type="uint" value="56"/>
-    <property name="tooltip-size" type="double" value="64"/>
+    <property name="icon-size" type="uint" value="80"/>
+    <property name="tooltip-size" type="double" value="80"/>
   </property>
 </channel>
 DESKEOF
@@ -1355,6 +1355,7 @@ if xfconf-query -c xfce4-panel -p /panels/panel-2/plugin-ids >/dev/null 2>&1; th
 fi
 xfce4-panel -r >/dev/null 2>&1 &
 
+xfconf-query -c xfce4-desktop -p /desktop-icons/icon-size -n -t uint -s 80 2>/dev/null || true
 if [ -f "$WALLPAPER" ]; then
     # Detect connected XRandR monitor name (e.g. 'builtin' on Termux:X11) and create properties
     MONITORS=$(xrandr 2>/dev/null | awk '/ connected/{print $1}')
